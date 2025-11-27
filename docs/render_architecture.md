@@ -4,6 +4,21 @@
 
 This document describes the high-performance Vulkan rendering architecture for the ECS system, designed to render thousands of entities efficiently.
 
+## Implementation Status
+
+**Completed:**
+- Instanced rendering via storage buffers (SSBO)
+- Double-buffered instance data (2 frames in flight)
+- 10,000 entities at ~25 FPS with single draw call
+- Profiling shows Python ECS iteration is bottleneck (~33ms/frame)
+
+**Performance Breakdown (10,000 entities):**
+| Stage | Time | % |
+|-------|------|---|
+| ECS iteration | ~33ms | 83% |
+| GPU upload | ~7ms | 17% |
+| GPU draw | ~0.4ms | <1% |
+
 ## Asset Approach: Hybrid Model
 
 We use a **hybrid approach** combining shared assets with per-entity overrides:
@@ -293,18 +308,25 @@ class RenderSystem(System):
         self.renderer.draw_instanced(self.instance_data)
 ```
 
-## Performance Expectations
+## Performance Results
 
-| Entity Count | Draw Calls | Expected FPS |
-|--------------|------------|--------------|
-| 100          | 1-2        | 60+ (vsync)  |
-| 1,000        | 1-2        | 60+ (vsync)  |
-| 10,000       | 1-2        | 60+          |
-| 100,000      | 1-2        | 30-60        |
+**Measured on RTX 4090:**
 
-Bottlenecks at high counts:
-- CPU: ECS query iteration, data extraction
-- GPU: Fragment shading (overdraw), memory bandwidth
+| Entity Count | Draw Calls | Measured FPS | Bottleneck |
+|--------------|------------|--------------|------------|
+| 100          | 1          | 60+ (vsync)  | None       |
+| 1,000        | 1          | 60+ (vsync)  | None       |
+| 10,000       | 1          | ~25          | Python ECS |
+| 100,000      | 1          | ~2-3         | Python ECS |
+
+**Key Finding:** GPU is essentially free (<1ms draw time). The bottleneck is entirely Python:
+- ECS `world.query()` iteration with 4 `get_component()` calls per entity
+- Data packing loop in `update_instance_data()`
+
+**Potential Optimizations:**
+- Use numpy arrays for bulk data operations
+- Cache component lookups in ECS
+- Move to compiled ECS library (esper, Cython)
 
 ## Future Optimizations
 

@@ -1,13 +1,51 @@
-# ECS Vulkan Renderer - Key Code Snippets
+# ECS Warp - Code Structure & Rendering
 
-This document contains the essential code for entity-driven rendering. Boilerplate Vulkan setup is omitted.
+This document describes the modular code structure and key rendering patterns.
 
-## Rendering Components
+## Project Structure
+
+```
+ecs_warp/
+├── main.py              # Entry point - game loop
+├── config.py            # Constants (WIDTH, HEIGHT, MAX_INSTANCES)
+├── timer.py             # Low-overhead profiling
+├── components.py        # All ECS components
+├── systems.py           # All ECS systems
+├── ecs/                 # Core ECS package
+│   ├── __init__.py      # Exports: Entity, World, System
+│   ├── entity.py        # Entity class
+│   ├── archetype.py     # Archetype storage (SoA)
+│   ├── world.py         # World manager
+│   └── system.py        # System base class
+├── renderer/            # Vulkan rendering (ECS-agnostic)
+│   ├── __init__.py      # Exports: VulkanRenderer
+│   └── vulkan.py        # Vulkan implementation
+└── shaders/             # GLSL shaders
+    ├── triangle_ssbo.vert
+    ├── triangle_ssbo.frag
+    └── *.spv            # Compiled SPIR-V
+```
+
+## Components (components.py)
 
 ```python
 @dataclass
+class Position:
+    x: float = 0.0
+    y: float = 0.0
+
+@dataclass
+class Velocity:
+    dx: float = 0.0
+    dy: float = 0.0
+
+@dataclass
+class Scale:
+    x: float = 1.0
+    y: float = 1.0
+
+@dataclass
 class Color:
-    """RGBA color component."""
     r: float = 1.0
     g: float = 1.0
     b: float = 1.0
@@ -15,125 +53,164 @@ class Color:
 
 @dataclass
 class Renderable:
-    """Marks entity as renderable."""
     visible: bool = True
+
+@dataclass
+class Health:
+    current: float = 100.0
+    maximum: float = 100.0
+
+@dataclass
+class Name:
+    value: str = ""
 ```
 
-## Shader Push Constants
+## Systems (systems.py)
 
-The vertex shader uses 6 scalar floats (24 bytes) to avoid alignment issues:
-
-```glsl
-// shaders/triangle_push.vert
-layout(push_constant) uniform PushConstants {
-    float offsetX;
-    float offsetY;
-    float r;
-    float g;
-    float b;
-    float a;
-} push;
-```
-
-**Important:** Using `vec2` + `vec4` causes alignment padding issues. Scalar floats work correctly.
-
-## Queueing Triangles for Rendering
+### MovementSystem
 
 ```python
-def queue_triangle(self, x: float, y: float, r: float, g: float, b: float, a: float = 1.0):
-    """Queue a triangle at position (x, y) with color (r, g, b, a).
-    Position is in NDC: -1 to 1 range."""
-    self.draw_list.append((x, y, r, g, b, a))
+class MovementSystem(System):
+    def update(self, delta_time: float):
+        for archetype, entities, (positions, velocities) in self.world.query_archetype(Position, Velocity):
+            for i in range(len(entities)):
+                positions[i].x += velocities[i].dx * delta_time
+                positions[i].y += velocities[i].dy * delta_time
 ```
 
-## Push Constants in Command Buffer
+### RenderSystem
 
-```python
-for (x, y, r, g, b, a) in self.draw_list:
-    push_data = ffi.new('float[6]', [x, y, r, g, b, a])
-    vkCmdPushConstants(cmd, self.pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 24, push_data)
-    vkCmdDraw(cmd, 3, 1, 0, 0)
-```
-
-## RenderSystem
-
-Queries entities with `Position` and renders them as triangles:
+Bridges ECS world with the Vulkan renderer:
 
 ```python
 class RenderSystem(System):
-    DEFAULT_COLORS = {
-        'Player': (0.2, 0.6, 1.0, 1.0),   # Blue
-        'Enemy': (1.0, 0.3, 0.3, 1.0),    # Red
-        'Rock': (0.5, 0.5, 0.5, 1.0),     # Gray
-        'Powerup': (1.0, 0.9, 0.2, 1.0),  # Gold
-    }
-
-    def __init__(self, renderer: VulkanRenderer):
-        super().__init__()
+    def __init__(self, renderer):
         self.renderer = renderer
 
     def update(self, delta_time: float):
+        instances = []
+
         for entity, position in self.world.query(Position):
-            # Skip invisible entities
             renderable = self.world.get_component(entity, Renderable)
             if renderable and not renderable.visible:
                 continue
 
-            # Get color from component or default by name
             color = self.world.get_component(entity, Color)
-            if color:
-                r, g, b, a = color.r, color.g, color.b, color.a
-            else:
-                name = self.world.get_component(entity, Name)
-                name_str = name.value if name else 'default'
-                r, g, b, a = self.DEFAULT_COLORS.get(name_str, (1.0, 1.0, 1.0, 1.0))
+            scale = self.world.get_component(entity, Scale)
 
             # Convert pixel coords to NDC (-1 to 1)
             ndc_x = (position.x / WIDTH) * 2.0 - 1.0
             ndc_y = (position.y / HEIGHT) * 2.0 - 1.0
 
-            self.renderer.queue_triangle(ndc_x, ndc_y, r, g, b, a)
+            instances.append((ndc_x, ndc_y, scale.x, scale.y, color.r, color.g, color.b, color.a))
 
+        self.renderer.update_instance_data(instances)
         self.renderer.draw_frame()
 ```
 
-## Creating Entities
+## Renderer (renderer/vulkan.py)
+
+The VulkanRenderer has **no knowledge of ECS**. It receives pre-packed instance data:
 
 ```python
-# Player with explicit color
-player = world.create_entity()
-world.add_component(player, Name("Player"))
-world.add_component(player, Position(100, 100))
-world.add_component(player, Velocity(100, 50))
-world.add_component(player, Health(100, 100))
-world.add_component(player, Renderable())
+class VulkanRenderer:
+    def update_instance_data(self, instances: list):
+        """Write instance data to GPU buffer.
+        Each instance: (x, y, scale_x, scale_y, r, g, b, a)"""
+        # Map GPU memory, pack floats, copy
+        ...
 
-# Enemy using default color from name
-enemy = world.create_entity()
-world.add_component(enemy, Name("Enemy"))
-world.add_component(enemy, Position(600, 300))
-world.add_component(enemy, Velocity(-80, 30))
-world.add_component(enemy, Health(50, 50))
-world.add_component(enemy, Renderable())
-
-# Entity with custom color
-powerup = world.create_entity()
-world.add_component(powerup, Name("Powerup"))
-world.add_component(powerup, Position(400, 200))
-world.add_component(powerup, Color(1.0, 0.9, 0.2, 1.0))  # Gold
-world.add_component(powerup, Renderable())
+    def draw_frame(self):
+        """Submit frame for rendering."""
+        # Wait for fence, acquire image, record commands, submit, present
+        ...
 ```
 
-## Registering Systems
+## Storage Buffer Shader (shaders/triangle_ssbo.vert)
+
+```glsl
+#version 450
+
+struct InstanceData {
+    vec2 position;
+    vec2 scale;
+    vec4 color;
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer InstanceBuffer {
+    InstanceData instances[];
+};
+
+const vec2 vertices[3] = vec2[](
+    vec2(0.0, -0.1),
+    vec2(0.1, 0.1),
+    vec2(-0.1, 0.1)
+);
+
+layout(location = 0) out vec4 fragColor;
+
+void main() {
+    InstanceData inst = instances[gl_InstanceIndex];
+    vec2 pos = vertices[gl_VertexIndex] * inst.scale + inst.position;
+    gl_Position = vec4(pos, 0.0, 1.0);
+    fragColor = inst.color;
+}
+```
+
+## Instance Data Layout (32 bytes, std430)
+
+```
+offset 0:  vec2 position  (8 bytes)
+offset 8:  vec2 scale     (8 bytes)
+offset 16: vec4 color     (16 bytes)
+```
+
+## Double Buffering
+
+Two instance buffers and descriptor sets prevent CPU-GPU conflicts:
 
 ```python
-world.add_system(MovementSystem())
-world.add_system(HealthDecaySystem(decay_rate=5.0))
-world.add_system(RenderSystem(renderer))
+FRAMES_IN_FLIGHT = 2
+
+# Frame N: Write to buffer[N % 2], GPU renders from buffer[(N-1) % 2]
+frame_idx = self.current_frame % FRAMES_IN_FLIGHT
+memory = self.instance_memories[frame_idx]
+```
+
+## Creating Entities (main.py)
+
+```python
+entity = world.create_entity()
+world.add_component(entity, Position(100, 100))
+world.add_component(entity, Velocity(50, 25))
+world.add_component(entity, Scale(0.5, 0.5))
+world.add_component(entity, Color(1.0, 0.5, 0.2, 1.0))
+world.add_component(entity, Renderable())
+```
+
+## Profiling (timer.py)
+
+```python
+from timer import timer
+
+timer.start('ecs_iteration')
+# ... do work ...
+timer.stop('ecs_iteration')
+
+# Print report every second
+timer.report()
+```
+
+Output:
+```
+FPS: 25
+  ecs_iteration: 33.2ms (25 samples)
+  gpu_upload: 7.0ms (25 samples)
+  gpu_draw: 0.4ms (25 samples)
 ```
 
 ## Coordinate System
 
-- **Pixel coordinates:** (0, 0) top-left, (WIDTH, HEIGHT) bottom-right
-- **NDC (Normalized Device Coordinates):** (-1, -1) to (1, 1)
+- **Pixel coords:** (0, 0) top-left → (WIDTH, HEIGHT) bottom-right
+- **NDC:** (-1, -1) → (1, 1)
 - **Conversion:** `ndc = (pixel / dimension) * 2.0 - 1.0`
