@@ -26,6 +26,42 @@ from archetype_ecs import (
 WIDTH = 800
 HEIGHT = 600
 
+
+# =============================================================================
+# Low-Overhead Timer for Profiling
+# =============================================================================
+
+class Timer:
+    """Low-overhead timer using time.perf_counter_ns()."""
+
+    def __init__(self):
+        self.samples = {}  # name -> list of durations (ns)
+        self._start_times = {}  # name -> start time (ns)
+
+    def start(self, name: str):
+        self._start_times[name] = time.perf_counter_ns()
+
+    def stop(self, name: str):
+        end = time.perf_counter_ns()
+        duration = end - self._start_times[name]
+        if name not in self.samples:
+            self.samples[name] = []
+        self.samples[name].append(duration)
+
+    def report(self, clear=True):
+        """Print average times in milliseconds."""
+        for name, samples in self.samples.items():
+            avg_ns = sum(samples) / len(samples)
+            avg_ms = avg_ns / 1_000_000
+            print(f"  {name}: {avg_ms:.3f}ms ({len(samples)} samples)")
+        if clear:
+            self.samples.clear()
+
+
+# Global timer instance
+timer = Timer()
+
+
 # Instance buffer constants
 INSTANCE_SIZE = 32  # bytes per instance: vec2 pos (8) + vec2 scale (8) + vec4 color (16)
 MAX_INSTANCES = 10000  # Support 10,000 entities
@@ -115,6 +151,8 @@ class VulkanRenderer:
             self.instance_count = 0
             return
 
+        timer.start('gpu_upload')
+
         count = min(len(instances), MAX_INSTANCES)
         self.instance_count = count
 
@@ -143,6 +181,8 @@ class VulkanRenderer:
         ffi.memmove(data_ptr, float_array, count * INSTANCE_SIZE)
 
         vkUnmapMemory(self.device, memory)
+
+        timer.stop('gpu_upload')
 
     def initialize(self):
         # Init SDL2
@@ -599,6 +639,8 @@ class VulkanRenderer:
         vkEndCommandBuffer(cmd)
 
     def draw_frame(self):
+        timer.start('gpu_draw')
+
         frame_idx = self.current_frame % FRAMES_IN_FLIGHT
         fence = self.in_flight_fences[frame_idx]
 
@@ -611,6 +653,7 @@ class VulkanRenderer:
                 self.device, self.swapchain, UINT64_MAX, self.image_available, None)
         except VkNotReady:
             self.draw_list.clear()
+            timer.stop('gpu_draw')
             return
 
         # Record command buffer with current draw list
@@ -641,6 +684,8 @@ class VulkanRenderer:
             pImageIndices=[image_index])
 
         self.vkQueuePresentKHR(self.queue, present_info)
+
+        timer.stop('gpu_draw')
 
         # Advance frame counter for double buffering
         self.current_frame += 1
@@ -707,6 +752,7 @@ class RenderSystem(System):
 
     def update(self, delta_time: float):
         # Build instance data from ECS entities
+        timer.start('ecs_iteration')
         instances = []
 
         for entity, position in self.world.query(Position):
@@ -735,6 +781,8 @@ class RenderSystem(System):
 
             # Instance data: (x, y, scale_x, scale_y, r, g, b, a)
             instances.append((ndc_x, ndc_y, scale_x, scale_y, r, g, b, a))
+
+        timer.stop('ecs_iteration')
 
         # Upload all instances to GPU and render
         self.renderer.update_instance_data(instances)
@@ -798,6 +846,7 @@ if __name__ == "__main__":
         if clock() * 1000 - last_time >= 1000:
             last_time = clock() * 1000
             print(f"FPS: {fps}")
+            timer.report()
             fps = 0
 
         if not renderer.process_events():
