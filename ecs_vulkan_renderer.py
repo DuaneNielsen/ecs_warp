@@ -28,7 +28,7 @@ HEIGHT = 600
 
 # Instance buffer constants
 INSTANCE_SIZE = 32  # bytes per instance: vec2 pos (8) + vec2 scale (8) + vec4 color (16)
-MAX_INSTANCES = 1000  # Start with 1000, can increase later
+MAX_INSTANCES = 10000  # Support 10,000 entities
 FRAMES_IN_FLIGHT = 2  # Double buffering
 
 
@@ -742,8 +742,10 @@ class RenderSystem(System):
 
 
 if __name__ == "__main__":
-    print("=== Step 11: Double Buffering ===\n")
-    print("CPU-GPU sync with fences, 2 frames in flight.")
+    import random
+
+    print("=== Step 12: 10,000 Entity Stress Test ===\n")
+    print("Testing performance with 10,000 moving entities.")
     print()
 
     renderer = VulkanRenderer()
@@ -752,42 +754,33 @@ if __name__ == "__main__":
 
     world = ArchetypeWorld()
 
-    # Create entities with positions, colors, and scales
-    player = world.create_entity()
-    world.add_component(player, Name("Player"))
-    world.add_component(player, Position(100, 100))
-    world.add_component(player, Velocity(100, 50))
-    world.add_component(player, Health(100, 100))
-    world.add_component(player, Scale(1.5, 1.5))  # Larger
-    world.add_component(player, Renderable())
+    # Create 10,000 entities with random positions, velocities, colors, and scales
+    NUM_ENTITIES = 10000
+    print(f"Creating {NUM_ENTITIES} entities...")
 
-    enemy = world.create_entity()
-    world.add_component(enemy, Name("Enemy"))
-    world.add_component(enemy, Position(700, 500))
-    world.add_component(enemy, Velocity(-80, -40))
-    world.add_component(enemy, Health(50, 50))
-    world.add_component(enemy, Scale(0.8, 0.8))  # Smaller
-    world.add_component(enemy, Renderable())
+    for i in range(NUM_ENTITIES):
+        entity = world.create_entity()
+        world.add_component(entity, Position(
+            random.uniform(50, WIDTH - 50),
+            random.uniform(50, HEIGHT - 50)))
+        world.add_component(entity, Velocity(
+            random.uniform(-100, 100),
+            random.uniform(-100, 100)))
+        world.add_component(entity, Scale(
+            random.uniform(0.2, 0.5),
+            random.uniform(0.2, 0.5)))
+        world.add_component(entity, Color(
+            random.random(),
+            random.random(),
+            random.random(),
+            1.0))
+        world.add_component(entity, Renderable())
 
-    rock = world.create_entity()
-    world.add_component(rock, Name("Rock"))
-    world.add_component(rock, Position(400, 300))
-    world.add_component(rock, Scale(2.0, 2.0))  # Big rock
-    world.add_component(rock, Renderable())
-
-    powerup = world.create_entity()
-    world.add_component(powerup, Name("Powerup"))
-    world.add_component(powerup, Position(300, 100))
-    world.add_component(powerup, Velocity(0, 30))
-    world.add_component(powerup, Scale(0.5, 0.5))  # Small powerup
-    world.add_component(powerup, Renderable())
-
-    # Add systems
+    # Add systems (no health decay for stress test)
     world.add_system(MovementSystem())
-    world.add_system(HealthDecaySystem(decay_rate=5.0))
     world.add_system(RenderSystem(renderer))
 
-    print("Entities: Player (blue), Enemy (red), Rock (gray), Powerup (gold)")
+    print(f"Created {NUM_ENTITIES} entities!")
     print("All rendered with ONE draw call via storage buffer!\n")
 
     # Main loop
