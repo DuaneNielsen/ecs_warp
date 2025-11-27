@@ -1,132 +1,149 @@
-# ECS Warp - Code Structure & Rendering
+# Code Snippets Reference
 
-This document describes the modular code structure and key rendering patterns.
+Quick copy-paste reference for common patterns.
 
-## Project Structure
+---
 
-```
-ecs_warp/
-├── main.py              # Entry point - game loop
-├── config.py            # Constants (WIDTH, HEIGHT, MAX_INSTANCES)
-├── timer.py             # Low-overhead profiling
-├── components.py        # All ECS components
-├── systems.py           # All ECS systems
-├── ecs/                 # Core ECS package
-│   ├── __init__.py      # Exports: Entity, World, System
-│   ├── entity.py        # Entity class
-│   ├── archetype.py     # Archetype storage (SoA)
-│   ├── world.py         # World manager
-│   └── system.py        # System base class
-├── renderer/            # Vulkan rendering (ECS-agnostic)
-│   ├── __init__.py      # Exports: VulkanRenderer
-│   └── vulkan.py        # Vulkan implementation
-└── shaders/             # GLSL shaders
-    ├── triangle_ssbo.vert
-    ├── triangle_ssbo.frag
-    └── *.spv            # Compiled SPIR-V
-```
-
-## Components (components.py)
+## Create Entity with Components
 
 ```python
-@dataclass
-class Position:
-    x: float = 0.0
-    y: float = 0.0
+from ecs import World
+from components import Position, Velocity, Scale, Color, Renderable
 
-@dataclass
-class Velocity:
-    dx: float = 0.0
-    dy: float = 0.0
+world = World()
 
-@dataclass
-class Scale:
-    x: float = 1.0
-    y: float = 1.0
-
-@dataclass
-class Color:
-    r: float = 1.0
-    g: float = 1.0
-    b: float = 1.0
-    a: float = 1.0
-
-@dataclass
-class Renderable:
-    visible: bool = True
-
-@dataclass
-class Health:
-    current: float = 100.0
-    maximum: float = 100.0
-
-@dataclass
-class Name:
-    value: str = ""
+entity = world.create_entity()
+world.add_component(entity, Position(100, 100))
+world.add_component(entity, Velocity(50, 25))
+world.add_component(entity, Scale(0.5, 0.5))
+world.add_component(entity, Color(1.0, 0.5, 0.2, 1.0))
+world.add_component(entity, Renderable())
 ```
 
-## Systems (systems.py)
+---
 
-### MovementSystem
+## Query Entities
 
 ```python
+# Simple query - returns list of (entity, component1, component2, ...)
+for entity, position in world.query(Position):
+    print(f"{entity}: {position.x}, {position.y}")
+
+# Get optional component
+color = world.get_component(entity, Color)
+if color:
+    print(f"Color: {color.r}, {color.g}, {color.b}")
+```
+
+---
+
+## Archetype Query (Cache-Efficient)
+
+```python
+# Best for bulk operations - iterates contiguous arrays
+for archetype, entities, (positions, velocities) in world.query_archetype(Position, Velocity):
+    for i in range(len(entities)):
+        positions[i].x += velocities[i].dx * delta_time
+        positions[i].y += velocities[i].dy * delta_time
+```
+
+---
+
+## Create a System
+
+```python
+from ecs import System
+from components import Position, Velocity
+
 class MovementSystem(System):
     def update(self, delta_time: float):
-        for archetype, entities, (positions, velocities) in self.world.query_archetype(Position, Velocity):
-            for i in range(len(entities)):
-                positions[i].x += velocities[i].dx * delta_time
-                positions[i].y += velocities[i].dy * delta_time
+        for entity, pos, vel in self.world.query(Position, Velocity):
+            pos.x += vel.dx * delta_time
+            pos.y += vel.dy * delta_time
+
+# Register system
+world.add_system(MovementSystem())
 ```
 
-### RenderSystem
+---
 
-Bridges ECS world with the Vulkan renderer:
+## Timer Profiling
 
 ```python
-class RenderSystem(System):
-    def __init__(self, renderer):
-        self.renderer = renderer
+from timer import timer
 
-    def update(self, delta_time: float):
-        instances = []
+timer.start('my_section')
+# ... do work ...
+timer.stop('my_section')
 
-        for entity, position in self.world.query(Position):
-            renderable = self.world.get_component(entity, Renderable)
-            if renderable and not renderable.visible:
-                continue
-
-            color = self.world.get_component(entity, Color)
-            scale = self.world.get_component(entity, Scale)
-
-            # Convert pixel coords to NDC (-1 to 1)
-            ndc_x = (position.x / WIDTH) * 2.0 - 1.0
-            ndc_y = (position.y / HEIGHT) * 2.0 - 1.0
-
-            instances.append((ndc_x, ndc_y, scale.x, scale.y, color.r, color.g, color.b, color.a))
-
-        self.renderer.update_instance_data(instances)
-        self.renderer.draw_frame()
+# Print averages (call once per second)
+timer.report()
 ```
 
-## Renderer (renderer/vulkan.py)
+---
 
-The VulkanRenderer has **no knowledge of ECS**. It receives pre-packed instance data:
+## Coordinate Conversion
 
 ```python
-class VulkanRenderer:
-    def update_instance_data(self, instances: list):
-        """Write instance data to GPU buffer.
-        Each instance: (x, y, scale_x, scale_y, r, g, b, a)"""
-        # Map GPU memory, pack floats, copy
-        ...
+from config import WIDTH, HEIGHT
 
-    def draw_frame(self):
-        """Submit frame for rendering."""
-        # Wait for fence, acquire image, record commands, submit, present
-        ...
+# Pixel to NDC (-1 to 1)
+ndc_x = (pixel_x / WIDTH) * 2.0 - 1.0
+ndc_y = (pixel_y / HEIGHT) * 2.0 - 1.0
+
+# NDC to Pixel
+pixel_x = (ndc_x + 1.0) * 0.5 * WIDTH
+pixel_y = (ndc_y + 1.0) * 0.5 * HEIGHT
 ```
 
-## Storage Buffer Shader (shaders/triangle_ssbo.vert)
+---
+
+## Renderer Instance Data
+
+```python
+# Pack instance: (x, y, scale_x, scale_y, r, g, b, a)
+instances = []
+instances.append((ndc_x, ndc_y, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0))  # Red triangle
+
+renderer.update_instance_data(instances)
+renderer.draw_frame()
+```
+
+---
+
+## Main Loop
+
+```python
+import time
+from timer import timer
+
+clock = time.perf_counter
+last_time = clock() * 1000
+last_frame = clock()
+fps = 0
+
+while renderer.running:
+    now = clock()
+    delta_time = now - last_frame
+    last_frame = now
+
+    # FPS counter
+    fps += 1
+    if clock() * 1000 - last_time >= 1000:
+        print(f"FPS: {fps}")
+        timer.report()
+        last_time = clock() * 1000
+        fps = 0
+
+    if not renderer.process_events():
+        break
+
+    world.update(delta_time)
+```
+
+---
+
+## GLSL: Storage Buffer Shader
 
 ```glsl
 #version 450
@@ -141,14 +158,6 @@ layout(std430, set = 0, binding = 0) readonly buffer InstanceBuffer {
     InstanceData instances[];
 };
 
-const vec2 vertices[3] = vec2[](
-    vec2(0.0, -0.1),
-    vec2(0.1, 0.1),
-    vec2(-0.1, 0.1)
-);
-
-layout(location = 0) out vec4 fragColor;
-
 void main() {
     InstanceData inst = instances[gl_InstanceIndex];
     vec2 pos = vertices[gl_VertexIndex] * inst.scale + inst.position;
@@ -157,60 +166,39 @@ void main() {
 }
 ```
 
-## Instance Data Layout (32 bytes, std430)
+---
+
+## Compile Shaders
+
+```bash
+glslangValidator -V shaders/triangle_ssbo.vert -o shaders/triangle_ssbo_vert.spv
+glslangValidator -V shaders/triangle_ssbo.frag -o shaders/triangle_ssbo_frag.spv
+```
+
+---
+
+## Instance Data Layout (std430)
 
 ```
-offset 0:  vec2 position  (8 bytes)
-offset 8:  vec2 scale     (8 bytes)
-offset 16: vec4 color     (16 bytes)
+struct InstanceData {  // 32 bytes total
+    vec2 position;     // offset 0,  8 bytes
+    vec2 scale;        // offset 8,  8 bytes
+    vec4 color;        // offset 16, 16 bytes
+};
 ```
 
-## Double Buffering
+---
 
-Two instance buffers and descriptor sets prevent CPU-GPU conflicts:
+## Double Buffering Pattern
 
 ```python
 FRAMES_IN_FLIGHT = 2
 
-# Frame N: Write to buffer[N % 2], GPU renders from buffer[(N-1) % 2]
-frame_idx = self.current_frame % FRAMES_IN_FLIGHT
-memory = self.instance_memories[frame_idx]
+frame_idx = current_frame % FRAMES_IN_FLIGHT
+buffer = instance_buffers[frame_idx]
+descriptor_set = descriptor_sets[frame_idx]
+fence = in_flight_fences[frame_idx]
+
+# Wait for this buffer to be free
+vkWaitForFences(device, 1, [fence], VK_TRUE, UINT64_MAX)
 ```
-
-## Creating Entities (main.py)
-
-```python
-entity = world.create_entity()
-world.add_component(entity, Position(100, 100))
-world.add_component(entity, Velocity(50, 25))
-world.add_component(entity, Scale(0.5, 0.5))
-world.add_component(entity, Color(1.0, 0.5, 0.2, 1.0))
-world.add_component(entity, Renderable())
-```
-
-## Profiling (timer.py)
-
-```python
-from timer import timer
-
-timer.start('ecs_iteration')
-# ... do work ...
-timer.stop('ecs_iteration')
-
-# Print report every second
-timer.report()
-```
-
-Output:
-```
-FPS: 25
-  ecs_iteration: 33.2ms (25 samples)
-  gpu_upload: 7.0ms (25 samples)
-  gpu_draw: 0.4ms (25 samples)
-```
-
-## Coordinate System
-
-- **Pixel coords:** (0, 0) top-left → (WIDTH, HEIGHT) bottom-right
-- **NDC:** (-1, -1) → (1, 1)
-- **Conversion:** `ndc = (pixel / dimension) * 2.0 - 1.0`
