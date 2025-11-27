@@ -109,7 +109,7 @@ class VulkanRenderer:
         return buffer, memory
 
     def update_instance_data(self, instances: list):
-        """Write instance data to the GPU buffer.
+        """Write instance data to the current frame's GPU buffer.
         Each instance is (x, y, scale_x, scale_y, r, g, b, a) - 8 floats = 32 bytes."""
         if not instances:
             self.instance_count = 0
@@ -118,8 +118,12 @@ class VulkanRenderer:
         count = min(len(instances), MAX_INSTANCES)
         self.instance_count = count
 
+        # Use current frame's buffer
+        frame_idx = self.current_frame % FRAMES_IN_FLIGHT
+        memory = self.instance_memories[frame_idx]
+
         # Map memory and write data
-        data_ptr = vkMapMemory(self.device, self.instance_memory, 0,
+        data_ptr = vkMapMemory(self.device, memory, 0,
                                count * INSTANCE_SIZE, 0)
 
         # Pack instance data as floats using ffi.new
@@ -138,7 +142,7 @@ class VulkanRenderer:
         # Copy to mapped memory
         ffi.memmove(data_ptr, float_array, count * INSTANCE_SIZE)
 
-        vkUnmapMemory(self.device, self.instance_memory)
+        vkUnmapMemory(self.device, memory)
 
     def initialize(self):
         # Init SDL2
@@ -496,51 +500,68 @@ class VulkanRenderer:
         self.vkAcquireNextImageKHR = vkGetInstanceProcAddr(self.instance, "vkAcquireNextImageKHR")
         self.vkQueuePresentKHR = vkGetInstanceProcAddr(self.instance, "vkQueuePresentKHR")
 
-        # Create instance storage buffer (Step 3)
+        # Create instance storage buffers (double buffered - Step 11)
         buffer_size = INSTANCE_SIZE * MAX_INSTANCES
-        self.instance_buffer, self.instance_memory = self._create_buffer(
-            size=buffer_size,
-            usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-            properties=VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
-        print(f"Instance buffer created: {buffer_size} bytes ({MAX_INSTANCES} instances)")
+        self.instance_buffers = []
+        self.instance_memories = []
+        for i in range(FRAMES_IN_FLIGHT):
+            buf, mem = self._create_buffer(
+                size=buffer_size,
+                usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                properties=VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+            self.instance_buffers.append(buf)
+            self.instance_memories.append(mem)
+        print(f"Instance buffers created: {FRAMES_IN_FLIGHT}x {buffer_size} bytes ({MAX_INSTANCES} instances)")
 
-        # Create descriptor pool (layout already created with pipeline)
+        # Create descriptor pool for multiple sets
         pool_size = VkDescriptorPoolSize(
             type=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-            descriptorCount=1)
+            descriptorCount=FRAMES_IN_FLIGHT)
 
         self.descriptor_pool = vkCreateDescriptorPool(self.device,
             VkDescriptorPoolCreateInfo(
                 sType=VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-                maxSets=1,
+                maxSets=FRAMES_IN_FLIGHT,
                 poolSizeCount=1,
                 pPoolSizes=[pool_size]), None)
 
-        # Allocate descriptor set
-        self.descriptor_set = vkAllocateDescriptorSets(self.device,
-            VkDescriptorSetAllocateInfo(
-                sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-                descriptorPool=self.descriptor_pool,
-                descriptorSetCount=1,
-                pSetLayouts=[self.descriptor_set_layout]))[0]
+        # Allocate and bind descriptor sets (one per frame)
+        self.descriptor_sets = []
+        for i in range(FRAMES_IN_FLIGHT):
+            desc_set = vkAllocateDescriptorSets(self.device,
+                VkDescriptorSetAllocateInfo(
+                    sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                    descriptorPool=self.descriptor_pool,
+                    descriptorSetCount=1,
+                    pSetLayouts=[self.descriptor_set_layout]))[0]
+            self.descriptor_sets.append(desc_set)
 
-        # Bind instance buffer to descriptor set (Step 5)
-        buffer_info = VkDescriptorBufferInfo(
-            buffer=self.instance_buffer,
-            offset=0,
-            range=INSTANCE_SIZE * MAX_INSTANCES)
+            # Bind buffer to descriptor set
+            buffer_info = VkDescriptorBufferInfo(
+                buffer=self.instance_buffers[i],
+                offset=0,
+                range=INSTANCE_SIZE * MAX_INSTANCES)
 
-        write_descriptor = VkWriteDescriptorSet(
-            sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            dstSet=self.descriptor_set,
-            dstBinding=0,
-            dstArrayElement=0,
-            descriptorCount=1,
-            descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-            pBufferInfo=[buffer_info])
+            write_descriptor = VkWriteDescriptorSet(
+                sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                dstSet=desc_set,
+                dstBinding=0,
+                dstArrayElement=0,
+                descriptorCount=1,
+                descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                pBufferInfo=[buffer_info])
 
-        vkUpdateDescriptorSets(self.device, 1, [write_descriptor], 0, None)
-        print("Descriptor set bound to instance buffer")
+            vkUpdateDescriptorSets(self.device, 1, [write_descriptor], 0, None)
+
+        # Create fences for CPU-GPU sync (one per frame in flight)
+        self.in_flight_fences = []
+        for i in range(FRAMES_IN_FLIGHT):
+            fence = vkCreateFence(self.device, VkFenceCreateInfo(
+                sType=VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+                flags=VK_FENCE_CREATE_SIGNALED_BIT), None)  # Start signaled
+            self.in_flight_fences.append(fence)
+
+        print(f"Double buffering initialized: {FRAMES_IN_FLIGHT} frames in flight")
 
         print("Vulkan initialized with instanced rendering!")
         return True
@@ -565,9 +586,10 @@ class VulkanRenderer:
 
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, self.pipeline)
 
-        # Bind descriptor set for storage buffer
+        # Bind current frame's descriptor set for storage buffer
+        frame_idx = self.current_frame % FRAMES_IN_FLIGHT
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-            self.pipeline_layout, 0, 1, [self.descriptor_set], 0, None)
+            self.pipeline_layout, 0, 1, [self.descriptor_sets[frame_idx]], 0, None)
 
         # Draw instances from storage buffer
         if self.instance_count > 0:
@@ -577,6 +599,13 @@ class VulkanRenderer:
         vkEndCommandBuffer(cmd)
 
     def draw_frame(self):
+        frame_idx = self.current_frame % FRAMES_IN_FLIGHT
+        fence = self.in_flight_fences[frame_idx]
+
+        # Wait for previous frame using this buffer to complete
+        vkWaitForFences(self.device, 1, [fence], VK_TRUE, UINT64_MAX)
+        vkResetFences(self.device, 1, [fence])
+
         try:
             image_index = self.vkAcquireNextImageKHR(
                 self.device, self.swapchain, UINT64_MAX, self.image_available, None)
@@ -588,7 +617,7 @@ class VulkanRenderer:
         cmd = self.command_buffers[image_index]
         self._record_command_buffer(cmd, image_index)
 
-        # Submit
+        # Submit with fence
         submit_info = VkSubmitInfo(
             sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,
             waitSemaphoreCount=1,
@@ -600,7 +629,7 @@ class VulkanRenderer:
             pSignalSemaphores=[self.render_finished])
 
         submit_list = ffi.new('VkSubmitInfo[1]', [submit_info])
-        vkQueueSubmit(self.queue, 1, submit_list, None)
+        vkQueueSubmit(self.queue, 1, submit_list, fence)  # Signal fence when done
 
         # Present
         present_info = VkPresentInfoKHR(
@@ -612,7 +641,9 @@ class VulkanRenderer:
             pImageIndices=[image_index])
 
         self.vkQueuePresentKHR(self.queue, present_info)
-        vkQueueWaitIdle(self.queue)
+
+        # Advance frame counter for double buffering
+        self.current_frame += 1
 
         # Clear draw list for next frame
         self.draw_list.clear()
@@ -628,12 +659,16 @@ class VulkanRenderer:
 
     def cleanup(self):
         vkDeviceWaitIdle(self.device)
+        # Destroy fences
+        for fence in self.in_flight_fences:
+            vkDestroyFence(self.device, fence, None)
         # Destroy descriptor resources
         vkDestroyDescriptorPool(self.device, self.descriptor_pool, None)
         vkDestroyDescriptorSetLayout(self.device, self.descriptor_set_layout, None)
-        # Destroy instance buffer
-        vkDestroyBuffer(self.device, self.instance_buffer, None)
-        vkFreeMemory(self.device, self.instance_memory, None)
+        # Destroy instance buffers
+        for buf, mem in zip(self.instance_buffers, self.instance_memories):
+            vkDestroyBuffer(self.device, buf, None)
+            vkFreeMemory(self.device, mem, None)
         vkDestroySemaphore(self.device, self.image_available, None)
         vkDestroySemaphore(self.device, self.render_finished, None)
         vkDestroyCommandPool(self.device, self.command_pool, None)
@@ -707,8 +742,8 @@ class RenderSystem(System):
 
 
 if __name__ == "__main__":
-    print("=== Step 10: Scale Component ===\n")
-    print("Entities with different sizes via Scale component.")
+    print("=== Step 11: Double Buffering ===\n")
+    print("CPU-GPU sync with fences, 2 frames in flight.")
     print()
 
     renderer = VulkanRenderer()
