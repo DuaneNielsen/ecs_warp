@@ -2,7 +2,7 @@
 """
 Physics Step 1: Simple Bouncing Ball
 
-A single ball that bounces off the walls of the screen.
+Balls that bounce off the walls of the screen.
 No gravity yet - just constant velocity with wall collisions.
 
 Key concepts:
@@ -13,8 +13,9 @@ Key concepts:
 
 import sys
 import time
+import random
 
-from config import WIDTH, HEIGHT
+from config import WIDTH, HEIGHT, NUM_WORLDS
 from timer import timer
 from ecs import World, System
 from components import Position, Velocity, Scale, Color, Renderable, WorldId
@@ -22,8 +23,11 @@ from systems import RenderSystem
 from renderer import VulkanRenderer
 
 
-# Ball radius in NDC space (for collision detection)
-BALL_RADIUS_PIXELS = 30
+# Ball radius in pixels (for collision detection)
+BALL_RADIUS_PIXELS = 20
+
+# Number of balls per world
+BALLS_PER_WORLD = 32
 
 
 class BallPhysicsSystem(System):
@@ -64,30 +68,46 @@ class BallPhysicsSystem(System):
 
 
 def main():
-    print("=== Physics Step 1: Bouncing Ball ===\n")
+    total_balls = NUM_WORLDS * BALLS_PER_WORLD
+    print("=== Physics Step 1: Bouncing Balls ===\n")
     print(f"Window: {WIDTH}x{HEIGHT}")
-    print("A single ball bouncing off the walls.")
+    print(f"{NUM_WORLDS} worlds, {BALLS_PER_WORLD} balls each = {total_balls} total balls")
     print("Press ESC or close window to exit.\n")
 
     # Initialize renderer
     renderer = VulkanRenderer()
-    if not renderer.initialize("Physics Step 1: Bouncing Ball"):
+    if not renderer.initialize("Physics Step 1: Bouncing Balls"):
         print("Failed to initialize renderer!")
         sys.exit(1)
 
     # Create ECS world
     world = World()
 
-    # Create a single bouncing ball
-    ball = world.create_entity()
-    world.add_component(ball, WorldId(0))  # World 0 (top-left viewport)
-    world.add_component(ball, Position(WIDTH / 2, HEIGHT / 2))  # Center of screen
-    world.add_component(ball, Velocity(300, 200))  # Moving diagonally (pixels/sec)
-    world.add_component(ball, Scale(0.15, 0.15))  # Size of the triangle
-    world.add_component(ball, Color(1.0, 0.5, 0.2, 1.0))  # Orange
-    world.add_component(ball, Renderable())
+    # Create balls in each of the 16 worlds
+    for world_id in range(NUM_WORLDS):
+        for _ in range(BALLS_PER_WORLD):
+            ball = world.create_entity()
+            world.add_component(ball, WorldId(world_id))
+            world.add_component(ball, Position(
+                random.uniform(BALL_RADIUS_PIXELS, WIDTH - BALL_RADIUS_PIXELS),
+                random.uniform(BALL_RADIUS_PIXELS, HEIGHT - BALL_RADIUS_PIXELS)
+            ))
+            # Random velocity between -300 and 300 pixels/sec
+            world.add_component(ball, Velocity(
+                random.uniform(-300, 300),
+                random.uniform(-300, 300)
+            ))
+            world.add_component(ball, Scale(0.08, 0.08))
+            # Random color
+            world.add_component(ball, Color(
+                random.uniform(0.3, 1.0),
+                random.uniform(0.3, 1.0),
+                random.uniform(0.3, 1.0),
+                1.0
+            ))
+            world.add_component(ball, Renderable())
 
-    print(f"Created ball at center with velocity (300, 200) px/sec")
+    print(f"Created {total_balls} balls across {NUM_WORLDS} worlds")
 
     # Add systems - physics first, then render
     world.add_system(BallPhysicsSystem())
