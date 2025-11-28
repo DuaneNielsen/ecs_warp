@@ -8,11 +8,12 @@ Quick copy-paste reference for common patterns.
 
 ```python
 from ecs import World
-from components import Position, Velocity, Scale, Color, Renderable
+from components import Position, Velocity, Scale, Color, Renderable, WorldId
 
 world = World()
 
 entity = world.create_entity()
+world.add_component(entity, WorldId(0))  # Assign to world 0-3
 world.add_component(entity, Position(100, 100))
 world.add_component(entity, Velocity(50, 25))
 world.add_component(entity, Scale(0.5, 0.5))
@@ -101,9 +102,9 @@ pixel_y = (ndc_y + 1.0) * 0.5 * HEIGHT
 ## Renderer Instance Data
 
 ```python
-# Pack instance: (x, y, scale_x, scale_y, r, g, b, a)
+# Pack instance: (x, y, scale_x, scale_y, r, g, b, a, world_id)
 instances = []
-instances.append((ndc_x, ndc_y, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0))  # Red triangle
+instances.append((ndc_x, ndc_y, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0))  # Red triangle, world 0
 
 renderer.update_instance_data(instances)
 renderer.draw_frame()
@@ -143,7 +144,7 @@ while renderer.running:
 
 ---
 
-## GLSL: Storage Buffer Shader
+## GLSL: Storage Buffer Shader (Multi-World)
 
 ```glsl
 #version 450
@@ -152,17 +153,32 @@ struct InstanceData {
     vec2 position;
     vec2 scale;
     vec4 color;
+    float world_id;
+    float _pad1, _pad2, _pad3;
 };
 
 layout(std430, set = 0, binding = 0) readonly buffer InstanceBuffer {
     InstanceData instances[];
 };
 
+layout(location = 0) out vec4 fragColor;
+layout(location = 1) flat out uint fragWorldId;
+
 void main() {
     InstanceData inst = instances[gl_InstanceIndex];
     vec2 pos = vertices[gl_VertexIndex] * inst.scale + inst.position;
+
+    // Map to 2x2 viewport grid
+    uint wid = uint(inst.world_id);
+    float col = float(wid & 1u);
+    float row = float(wid >> 1u);
+    pos = pos * 0.5;
+    pos.x += col - 0.5;
+    pos.y += row - 0.5;
+
     gl_Position = vec4(pos, 0.0, 1.0);
     fragColor = inst.color;
+    fragWorldId = wid;
 }
 ```
 
@@ -180,10 +196,12 @@ glslangValidator -V shaders/triangle_ssbo.frag -o shaders/triangle_ssbo_frag.spv
 ## Instance Data Layout (std430)
 
 ```
-struct InstanceData {  // 32 bytes total
+struct InstanceData {  // 48 bytes total (std430 aligned)
     vec2 position;     // offset 0,  8 bytes
     vec2 scale;        // offset 8,  8 bytes
     vec4 color;        // offset 16, 16 bytes
+    float world_id;    // offset 32, 4 bytes
+    float _pad[3];     // offset 36, 12 bytes (align to 16)
 };
 ```
 

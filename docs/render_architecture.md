@@ -9,14 +9,16 @@ This document describes the high-performance Vulkan rendering architecture for t
 **Completed:**
 - Instanced rendering via storage buffers (SSBO)
 - Double-buffered instance data (2 frames in flight)
-- 10,000 entities at ~25 FPS with single draw call
-- Profiling shows Python ECS iteration is bottleneck (~33ms/frame)
+- Multi-world rendering: 4 worlds in 2x2 viewport grid
+- Single draw call renders all worlds with GPU-side clipping
+- 10,000 entities at ~20 FPS with single draw call
+- Profiling shows Python ECS iteration is bottleneck (~37ms/frame)
 
-**Performance Breakdown (10,000 entities):**
+**Performance Breakdown (10,000 entities across 4 worlds):**
 | Stage | Time | % |
 |-------|------|---|
-| ECS iteration | ~33ms | 83% |
-| GPU upload | ~7ms | 17% |
+| ECS iteration | ~37ms | 79% |
+| GPU upload | ~10ms | 21% |
 | GPU draw | ~0.4ms | <1% |
 
 ## Asset Approach: Hybrid Model
@@ -37,6 +39,7 @@ We use a **hybrid approach** combining shared assets with per-entity overrides:
 │                    ECS World                            │
 │                                                         │
 │  Entity 1:              Entity 2:              ...      │
+│  ├─ WorldId(0)          ├─ WorldId(1)                  │
 │  ├─ Position(x, y)      ├─ Position(x, y)              │
 │  ├─ Shape("circle")     ├─ Shape("triangle")           │
 │  ├─ Color(r,g,b,a)      ├─ Color(r,g,b,a)              │
@@ -51,6 +54,7 @@ We use a **hybrid approach** combining shared assets with per-entity overrides:
 - Textures (future)
 
 **Per-Entity (ECS Components):**
+- WorldId (0-3 for viewport assignment)
 - Position
 - Color/Tint
 - Scale
@@ -87,35 +91,79 @@ Target (fast):
 │              Instance Storage Buffer                    │
 ├────────────────────────────────────────────────────────┤
 │ struct InstanceData {                                  │
-│     vec2 position;    // 8 bytes                       │
-│     vec2 scale;       // 8 bytes                       │
-│     vec4 color;       // 16 bytes                      │
-│ };  // 32 bytes per instance, aligned                  │
+│     vec2 position;    // 8 bytes  (offset 0)           │
+│     vec2 scale;       // 8 bytes  (offset 8)           │
+│     vec4 color;       // 16 bytes (offset 16)          │
+│     float world_id;   // 4 bytes  (offset 32)          │
+│     float _pad[3];    // 12 bytes (offset 36)          │
+│ };  // 48 bytes per instance (std430 aligned)          │
 │                                                        │
 │ [Instance 0][Instance 1][Instance 2]...[Instance N]    │
 └────────────────────────────────────────────────────────┘
 ```
 
-#### 3. Vertex Shader Access
+#### 3. Vertex Shader (Multi-World)
 
 ```glsl
 #version 450
-
-layout(std430, set = 0, binding = 0) readonly buffer InstanceBuffer {
-    InstanceData instances[];
-};
 
 struct InstanceData {
     vec2 position;
     vec2 scale;
     vec4 color;
+    float world_id;
+    float _pad1, _pad2, _pad3;
 };
+
+layout(std430, set = 0, binding = 0) readonly buffer InstanceBuffer {
+    InstanceData instances[];
+};
+
+layout(location = 0) out vec4 fragColor;
+layout(location = 1) flat out uint fragWorldId;
 
 void main() {
     InstanceData inst = instances[gl_InstanceIndex];
     vec2 pos = vertices[gl_VertexIndex] * inst.scale + inst.position;
+
+    // Map to 2x2 viewport grid based on world_id
+    uint wid = uint(inst.world_id);
+    float col = float(wid & 1u);   // 0 or 1
+    float row = float(wid >> 1u);  // 0 or 1
+
+    pos = pos * 0.5;              // Scale to half size
+    pos.x += col - 0.5;           // Offset to quadrant
+    pos.y += row - 0.5;
+
     gl_Position = vec4(pos, 0.0, 1.0);
     fragColor = inst.color;
+    fragWorldId = wid;
+}
+```
+
+#### 4. Fragment Shader (Viewport Clipping)
+
+```glsl
+#version 450
+
+layout(location = 0) in vec4 fragColor;
+layout(location = 1) flat in uint fragWorldId;
+layout(location = 0) out vec4 outColor;
+
+void main() {
+    // Discard fragments outside their assigned quadrant
+    float halfW = 400.0, halfH = 300.0;
+    uint col = fragWorldId & 1u;
+    uint row = fragWorldId >> 1u;
+
+    float minX = col * halfW, maxX = minX + halfW;
+    float minY = row * halfH, maxY = minY + halfH;
+
+    if (gl_FragCoord.x < minX || gl_FragCoord.x >= maxX ||
+        gl_FragCoord.y < minY || gl_FragCoord.y >= maxY) {
+        discard;
+    }
+    outColor = fragColor;
 }
 ```
 
@@ -216,18 +264,22 @@ class InstanceBufferPool:
 
 #### Struct Alignment (std430)
 ```
-InstanceData (32 bytes, aligned):
-  offset 0:  vec2 position  (8 bytes)
-  offset 8:  vec2 scale     (8 bytes)
-  offset 16: vec4 color     (16 bytes)
+InstanceData (48 bytes, std430 aligned):
+  offset 0:  vec2 position   (8 bytes)
+  offset 8:  vec2 scale      (8 bytes)
+  offset 16: vec4 color      (16 bytes)
+  offset 32: float world_id  (4 bytes)
+  offset 36: float _pad[3]   (12 bytes)  // Align to 16-byte boundary
 ```
+
+**Why 48 bytes?** std430 requires structs containing vec4 to be aligned to 16 bytes.
 
 #### Buffer Sizing
 ```
 Max entities: 10,000
-Instance size: 32 bytes
-Buffer size: 320,000 bytes (~312 KB per buffer)
-Total (2 buffers): ~625 KB
+Instance size: 48 bytes
+Buffer size: 480,000 bytes (~469 KB per buffer)
+Total (2 buffers): ~938 KB
 ```
 
 ### Shape Registry
@@ -256,6 +308,10 @@ class ShapeRegistry:
 ### Rendering Components (ECS)
 
 ```python
+@dataclass
+class WorldId:
+    value: int = 0  # 0-3 for 2x2 viewport grid
+
 @dataclass
 class Position:
     x: float = 0.0
@@ -327,6 +383,34 @@ class RenderSystem(System):
 - Use numpy arrays for bulk data operations
 - Cache component lookups in ECS
 - Move to compiled ECS library (esper, Cython)
+
+## Multi-World Rendering
+
+The engine supports rendering multiple independent worlds in a 2x2 viewport grid using a single draw call.
+
+### Viewport Layout
+```
++-------+-------+
+| W0    | W1    |  W0 = top-left     (world_id = 0)
++-------+-------+  W1 = top-right    (world_id = 1)
+| W2    | W3    |  W2 = bottom-left  (world_id = 2)
++-------+-------+  W3 = bottom-right (world_id = 3)
+```
+
+### How It Works
+
+1. **WorldId Component**: Each entity has a `WorldId(0-3)` component
+2. **Single Buffer**: All entities from all worlds packed into one instance buffer
+3. **Vertex Shader**: Transforms positions to correct quadrant based on world_id
+4. **Fragment Shader**: Clips fragments to viewport boundaries via `discard`
+5. **Single Draw Call**: `vkCmdDraw(3, instance_count, 0, 0)` renders all 4 worlds
+
+### Key Benefits
+
+- **Component Locality**: All Position components contiguous in memory regardless of world
+- **Single Draw Call**: No per-world GPU state changes
+- **Uniform Systems**: MovementSystem etc. operate on all entities identically
+- **GPU Clipping**: Fragment shader handles viewport boundaries efficiently
 
 ## Future Optimizations
 
