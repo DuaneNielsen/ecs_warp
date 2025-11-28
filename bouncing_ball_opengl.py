@@ -26,6 +26,12 @@ TOTAL_BALLS = NUM_WORLDS * BALLS_PER_WORLD
 BALL_RADIUS_MIN = 4.0
 BALL_RADIUS_MAX = 12.0
 
+# Random scale factors for each world (0.4 to 0.9 of tile size)
+WORLD_SCALE_MIN = 0.4
+WORLD_SCALE_MAX = 0.9
+world_scale_x = [random.uniform(WORLD_SCALE_MIN, WORLD_SCALE_MAX) for _ in range(NUM_WORLDS)]
+world_scale_y = [random.uniform(WORLD_SCALE_MIN, WORLD_SCALE_MAX) for _ in range(NUM_WORLDS)]
+
 # Benchmarking flag
 RENDER_ENABLED = True
 BENCHMARK_FRAMES = 1000  # Run this many frames in benchmark mode
@@ -43,11 +49,12 @@ def physics_step(
     vel_y: wp.array(dtype=float),
     radius: wp.array(dtype=float),
     world_id: wp.array(dtype=int),
+    # Per-world bounds (precomputed)
+    world_min_x: wp.array(dtype=float),
+    world_max_x: wp.array(dtype=float),
+    world_min_y: wp.array(dtype=float),
+    world_max_y: wp.array(dtype=float),
     dt: float,
-    tile_width: float,
-    tile_height: float,
-    wall_thickness: float,
-    grid_cols: int,
 ):
     """Fused integrate + collide kernel for minimal launch overhead."""
     tid = wp.tid()
@@ -62,15 +69,11 @@ def physics_step(
     px = pos_x[tid] + vx * dt
     py = pos_y[tid] + vy * dt
 
-    # Calculate world bounds
-    col = wid % grid_cols
-    row = wid / grid_cols
-    world_offset_x = float(col) * tile_width
-    world_offset_y = float(row) * tile_height
-    wall_min_x = world_offset_x + wall_thickness
-    wall_max_x = world_offset_x + tile_width - wall_thickness
-    wall_min_y = world_offset_y + wall_thickness
-    wall_max_y = world_offset_y + tile_height - wall_thickness
+    # Get per-world bounds
+    wall_min_x = world_min_x[wid]
+    wall_max_x = world_max_x[wid]
+    wall_min_y = world_min_y[wid]
+    wall_max_y = world_max_y[wid]
 
     # Collide walls
     if px - r < wall_min_x:
@@ -151,27 +154,49 @@ for i in range(NUM_WALLS):
     body_id = renderer.register_body(f"wall_body_{i}")
     wall_bodies.append(body_id)
 
+# Per-world bounds for physics (will be copied to GPU)
+np_world_min_x = np.zeros(NUM_WORLDS, dtype=np.float32)
+np_world_max_x = np.zeros(NUM_WORLDS, dtype=np.float32)
+np_world_min_y = np.zeros(NUM_WORLDS, dtype=np.float32)
+np_world_max_y = np.zeros(NUM_WORLDS, dtype=np.float32)
+
 # Build wall data and create shapes attached to bodies
-# Walls are created at origin, body transform positions them
 wall_extents = []  # Store extents for each wall
 wall_transforms = []  # Initial transforms (pos, rot as quaternion)
 
 for wid in range(NUM_WORLDS):
     col = wid % GRID_COLS
     row = wid // GRID_COLS
-    ox = col * TILE_WIDTH
-    oy = row * TILE_HEIGHT
+
+    # Tile center in pixel coords
+    tile_cx = (col + 0.5) * TILE_WIDTH
+    tile_cy = (row + 0.5) * TILE_HEIGHT
+
+    # Scaled box dimensions for this world
+    box_w = TILE_WIDTH * world_scale_x[wid]
+    box_h = TILE_HEIGHT * world_scale_y[wid]
+
+    # Box bounds in pixel coords
+    box_min_x = tile_cx - box_w / 2
+    box_max_x = tile_cx + box_w / 2
+    box_min_y = tile_cy - box_h / 2
+    box_max_y = tile_cy + box_h / 2
+
+    # Store bounds for physics (inner edge, accounting for wall thickness)
+    np_world_min_x[wid] = box_min_x + WALL_THICKNESS
+    np_world_max_x[wid] = box_max_x - WALL_THICKNESS
+    np_world_min_y[wid] = box_min_y + WALL_THICKNESS
+    np_world_max_y[wid] = box_max_y - WALL_THICKNESS
 
     # 4 walls per world: bottom, top, left, right
     wall_specs = [
-        (ox + TILE_WIDTH/2, oy + WALL_THICKNESS/2, TILE_WIDTH, WALL_THICKNESS),
-        (ox + TILE_WIDTH/2, oy + TILE_HEIGHT - WALL_THICKNESS/2, TILE_WIDTH, WALL_THICKNESS),
-        (ox + WALL_THICKNESS/2, oy + TILE_HEIGHT/2, WALL_THICKNESS, TILE_HEIGHT),
-        (ox + TILE_WIDTH - WALL_THICKNESS/2, oy + TILE_HEIGHT/2, WALL_THICKNESS, TILE_HEIGHT),
+        (tile_cx, box_min_y + WALL_THICKNESS/2, box_w, WALL_THICKNESS),  # bottom
+        (tile_cx, box_max_y - WALL_THICKNESS/2, box_w, WALL_THICKNESS),  # top
+        (box_min_x + WALL_THICKNESS/2, tile_cy, WALL_THICKNESS, box_h),  # left
+        (box_max_x - WALL_THICKNESS/2, tile_cy, WALL_THICKNESS, box_h),  # right
     ]
 
     for cx, cy, w, h in wall_specs:
-        wall_idx = len(wall_extents)
         extents = (w * SCALE / 2, 0.1, h * SCALE / 2)
         wall_extents.append(extents)
 
@@ -181,7 +206,6 @@ for wid in range(NUM_WORLDS):
         wall_transforms.append((*pos, *rot))  # 7 floats: px, py, pz, qx, qy, qz, qw
 
 # Create wall shapes attached to their bodies
-# Shapes are at local origin (0,0,0), body transform moves them
 renderer.begin_frame(0.0)
 for i in range(NUM_WALLS):
     renderer.render_box(
@@ -194,8 +218,12 @@ for i in range(NUM_WALLS):
     )
 renderer.end_frame()
 
-# Create GPU array for body transforms
+# Create GPU arrays for body transforms and world bounds
 body_transforms = wp.array(wall_transforms, dtype=wp.transform, device="cuda")
+gpu_world_min_x = wp.array(np_world_min_x, dtype=float, device="cuda")
+gpu_world_max_x = wp.array(np_world_max_x, dtype=float, device="cuda")
+gpu_world_min_y = wp.array(np_world_min_y, dtype=float, device="cuda")
+gpu_world_max_y = wp.array(np_world_max_y, dtype=float, device="cuda")
 
 
 # =============================================================================
@@ -219,17 +247,18 @@ np_world_id = np.zeros(TOTAL_BALLS, dtype=np.int32)
 np_colors = []
 
 for wid in range(NUM_WORLDS):
-    col = wid % GRID_COLS
-    row = wid // GRID_COLS
-    ox = col * TILE_WIDTH
-    oy = row * TILE_HEIGHT
+    # Use precomputed per-world bounds
+    min_x = np_world_min_x[wid]
+    max_x = np_world_max_x[wid]
+    min_y = np_world_min_y[wid]
+    max_y = np_world_max_y[wid]
 
     for i in range(BALLS_PER_WORLD):
         idx = wid * BALLS_PER_WORLD + i
         r = random.uniform(BALL_RADIUS_MIN, BALL_RADIUS_MAX)
 
-        np_pos_x[idx] = ox + random.uniform(WALL_THICKNESS + r, TILE_WIDTH - WALL_THICKNESS - r)
-        np_pos_y[idx] = oy + random.uniform(WALL_THICKNESS + r, TILE_HEIGHT - WALL_THICKNESS - r)
+        np_pos_x[idx] = random.uniform(min_x + r, max_x - r)
+        np_pos_y[idx] = random.uniform(min_y + r, max_y - r)
         np_vel_x[idx] = random.uniform(-200, 200)
         np_vel_y[idx] = random.uniform(-200, 200)
         np_radius[idx] = r
@@ -269,7 +298,7 @@ if RENDER_ENABLED:
         # GPU physics (single fused kernel)
         wp.launch(physics_step, dim=TOTAL_BALLS,
                   inputs=[ball_pos_x, ball_pos_y, ball_vel_x, ball_vel_y, ball_radius, ball_world_id,
-                          dt, TILE_WIDTH, TILE_HEIGHT, WALL_THICKNESS, GRID_COLS], device="cuda")
+                          gpu_world_min_x, gpu_world_max_x, gpu_world_min_y, gpu_world_max_y, dt], device="cuda")
 
         # Pack for rendering (GPU, no copy)
         wp.launch(pack_positions_for_render, dim=TOTAL_BALLS,
@@ -306,7 +335,7 @@ else:
     for _ in range(10):
         wp.launch(physics_step, dim=TOTAL_BALLS,
                   inputs=[ball_pos_x, ball_pos_y, ball_vel_x, ball_vel_y, ball_radius, ball_world_id,
-                          dt, TILE_WIDTH, TILE_HEIGHT, WALL_THICKNESS, GRID_COLS], device="cuda")
+                          gpu_world_min_x, gpu_world_max_x, gpu_world_min_y, gpu_world_max_y, dt], device="cuda")
     wp.synchronize()
 
     # Timed run
@@ -314,7 +343,7 @@ else:
     for _ in range(BENCHMARK_FRAMES):
         wp.launch(physics_step, dim=TOTAL_BALLS,
                   inputs=[ball_pos_x, ball_pos_y, ball_vel_x, ball_vel_y, ball_radius, ball_world_id,
-                          dt, TILE_WIDTH, TILE_HEIGHT, WALL_THICKNESS, GRID_COLS], device="cuda")
+                          gpu_world_min_x, gpu_world_max_x, gpu_world_min_y, gpu_world_max_y, dt], device="cuda")
     wp.synchronize()
     elapsed = time.perf_counter() - start
 
