@@ -12,15 +12,15 @@ import random
 from config import WIDTH, HEIGHT, MAX_INSTANCES
 from timer import timer
 from ecs import World
-from components import Position, Velocity, Scale, Color, Renderable
+from components import Position, Velocity, Scale, Color, Renderable, WorldId
 from systems import MovementSystem, RenderSystem
 from renderer import VulkanRenderer
 
 
 def main():
     """Main application entry point."""
-    print("=== ECS Warp - 10,000 Entity Stress Test ===\n")
-    print("Testing performance with 10,000 moving entities.")
+    print("=== ECS Warp - Multi-World Rendering ===\n")
+    print("Testing 4 worlds in 2x2 grid with 2,500 entities each (10,000 total).")
     print()
 
     # Initialize renderer
@@ -38,6 +38,7 @@ def main():
 
     for i in range(NUM_ENTITIES):
         entity = world.create_entity()
+        world.add_component(entity, WorldId(i % 4))  # Distribute across 4 worlds
         world.add_component(entity, Position(
             random.uniform(50, WIDTH - 50),
             random.uniform(50, HEIGHT - 50)))
@@ -58,7 +59,7 @@ def main():
     world.add_system(MovementSystem())
     world.add_system(RenderSystem(renderer))
 
-    print(f"Created {NUM_ENTITIES} entities!")
+    print(f"Created {NUM_ENTITIES} entities across 4 worlds!")
     print("All rendered with ONE draw call via storage buffer!\n")
 
     # Main loop

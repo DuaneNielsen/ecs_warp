@@ -5,7 +5,7 @@ Systems contain the logic that operates on entities with specific components.
 """
 
 from ecs import System
-from components import Position, Velocity, Health, Name, Color, Scale, Renderable
+from components import Position, Velocity, Health, Name, Color, Scale, Renderable, WorldId
 from config import WIDTH, HEIGHT
 from timer import timer
 
@@ -68,9 +68,39 @@ class RenderSystem(System):
         'Powerup': (1.0, 0.9, 0.2, 1.0),   # Gold
     }
 
-    def __init__(self, renderer):
+    def __init__(self, renderer, show_boundaries: bool = True):
         super().__init__()
         self.renderer = renderer
+        self.show_boundaries = show_boundaries
+        self._boundary_instances = self._create_boundary_instances() if show_boundaries else []
+
+    def _create_boundary_instances(self):
+        """Create boundary line instances for each viewport."""
+        boundaries = []
+        # White color for boundaries
+        r, g, b, a = 1.0, 1.0, 1.0, 1.0
+        # Thin triangles along edges (using small scale)
+        line_scale = 0.02
+
+        for world_id in range(4):
+            wid = float(world_id)
+            # Create border markers at the corners and edges of each viewport
+            # These will be transformed by the shader to the correct quadrant
+
+            # Top edge - line of triangles
+            for x in range(-10, 11, 2):
+                boundaries.append((x * 0.1, 0.95, line_scale, line_scale, r, g, b, a, wid))
+            # Bottom edge
+            for x in range(-10, 11, 2):
+                boundaries.append((x * 0.1, -0.95, line_scale, line_scale, r, g, b, a, wid))
+            # Left edge
+            for y in range(-10, 11, 2):
+                boundaries.append((-0.95, y * 0.1, line_scale, line_scale, r, g, b, a, wid))
+            # Right edge
+            for y in range(-10, 11, 2):
+                boundaries.append((0.95, y * 0.1, line_scale, line_scale, r, g, b, a, wid))
+
+        return boundaries
 
     def update(self, delta_time: float):
         # Build instance data from ECS entities
@@ -101,8 +131,16 @@ class RenderSystem(System):
             scale_x = scale.x if scale else 1.0
             scale_y = scale.y if scale else 1.0
 
-            # Instance data: (x, y, scale_x, scale_y, r, g, b, a)
-            instances.append((ndc_x, ndc_y, scale_x, scale_y, r, g, b, a))
+            # Get world_id for multi-world viewport rendering
+            world_id_comp = self.world.get_component(entity, WorldId)
+            world_id = float(world_id_comp.value) if world_id_comp else 0.0
+
+            # Instance data: (x, y, scale_x, scale_y, r, g, b, a, world_id)
+            instances.append((ndc_x, ndc_y, scale_x, scale_y, r, g, b, a, world_id))
+
+        # Add boundary markers for debugging
+        if self.show_boundaries:
+            instances.extend(self._boundary_instances)
 
         timer.stop('ecs_iteration')
 

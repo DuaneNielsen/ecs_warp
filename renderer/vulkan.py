@@ -69,7 +69,7 @@ class VulkanRenderer:
         """
         Write instance data to the current frame's GPU buffer.
 
-        Each instance is (x, y, scale_x, scale_y, r, g, b, a) - 8 floats = 32 bytes.
+        Each instance is (x, y, scale_x, scale_y, r, g, b, a, world_id) - 10 floats = 40 bytes.
         Positions should be in NDC (-1 to 1 range).
         """
         if not instances:
@@ -87,18 +87,22 @@ class VulkanRenderer:
         data_ptr = vkMapMemory(self.device, memory, 0,
                                count * INSTANCE_SIZE, 0)
 
-        # Pack instance data as floats using ffi.new
-        float_array = ffi.new(f'float[{count * 8}]')
+        # Pack instance data as floats using ffi.new (12 floats per instance: 9 data + 3 padding for std430)
+        float_array = ffi.new(f'float[{count * 12}]')
         for i, inst in enumerate(instances[:count]):
-            base = i * 8  # 8 floats per instance
-            float_array[base + 0] = inst[0]  # x
-            float_array[base + 1] = inst[1]  # y
-            float_array[base + 2] = inst[2]  # scale_x
-            float_array[base + 3] = inst[3]  # scale_y
-            float_array[base + 4] = inst[4]  # r
-            float_array[base + 5] = inst[5]  # g
-            float_array[base + 6] = inst[6]  # b
-            float_array[base + 7] = inst[7]  # a
+            base = i * 12  # 12 floats per instance (48 bytes)
+            float_array[base + 0] = inst[0]   # x
+            float_array[base + 1] = inst[1]   # y
+            float_array[base + 2] = inst[2]   # scale_x
+            float_array[base + 3] = inst[3]   # scale_y
+            float_array[base + 4] = inst[4]   # r
+            float_array[base + 5] = inst[5]   # g
+            float_array[base + 6] = inst[6]   # b
+            float_array[base + 7] = inst[7]   # a
+            float_array[base + 8] = inst[8]   # world_id
+            float_array[base + 9] = 0.0       # padding
+            float_array[base + 10] = 0.0      # padding
+            float_array[base + 11] = 0.0      # padding
 
         # Copy to mapped memory
         ffi.memmove(data_ptr, float_array, count * INSTANCE_SIZE)

@@ -64,6 +64,19 @@ class Renderable:
 
 
 # =============================================================================
+# World Components
+# =============================================================================
+
+@dataclass
+class WorldId:
+    """Tags which world (0-3) an entity belongs to for viewport rendering."""
+    value: int = 0
+
+    def __repr__(self):
+        return f"WorldId({self.value})"
+
+
+# =============================================================================
 # Gameplay Components
 # =============================================================================
 
