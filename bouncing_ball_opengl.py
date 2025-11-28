@@ -1,6 +1,10 @@
 #!/usr/bin/env python
 """
 Warp + OpenGL demo - 64 worlds (8x8) with GPU physics and zero-copy rendering.
+
+Physics uses LOCAL coordinates per world (0 to box_width, 0 to box_height).
+Boxes rotate around their centers with proper collision physics.
+Rendering transforms local -> global on GPU.
 """
 
 import random
@@ -32,31 +36,42 @@ WORLD_SCALE_MAX = 0.9
 world_scale_x = [random.uniform(WORLD_SCALE_MIN, WORLD_SCALE_MAX) for _ in range(NUM_WORLDS)]
 world_scale_y = [random.uniform(WORLD_SCALE_MIN, WORLD_SCALE_MAX) for _ in range(NUM_WORLDS)]
 
+# Per-world rotation speeds (radians/second)
+ROTATION_SPEED_MIN = 0.3
+ROTATION_SPEED_MAX = 1.5
+world_rot_speed = [random.uniform(ROTATION_SPEED_MIN, ROTATION_SPEED_MAX) * random.choice([-1, 1])
+                   for _ in range(NUM_WORLDS)]
+
 # Benchmarking flag
 RENDER_ENABLED = True
-BENCHMARK_FRAMES = 1000  # Run this many frames in benchmark mode
+BENCHMARK_FRAMES = 1000
 
 
 # =============================================================================
-# Warp Kernels for GPU Physics (fused for minimal launch overhead)
+# Warp Kernels for GPU Physics (LOCAL COORDINATES + ROTATION)
 # =============================================================================
 
 @wp.kernel
-def physics_step(
+def physics_step_rotating(
     pos_x: wp.array(dtype=float),
     pos_y: wp.array(dtype=float),
     vel_x: wp.array(dtype=float),
     vel_y: wp.array(dtype=float),
     radius: wp.array(dtype=float),
     world_id: wp.array(dtype=int),
-    # Per-world bounds (precomputed)
-    world_min_x: wp.array(dtype=float),
-    world_max_x: wp.array(dtype=float),
-    world_min_y: wp.array(dtype=float),
-    world_max_y: wp.array(dtype=float),
+    # Per-world LOCAL bounds (half-widths from center)
+    world_half_w: wp.array(dtype=float),
+    world_half_h: wp.array(dtype=float),
+    # Per-world rotation (precomputed cos/sin)
+    world_cos: wp.array(dtype=float),
+    world_sin: wp.array(dtype=float),
     dt: float,
 ):
-    """Fused integrate + collide kernel for minimal launch overhead."""
+    """
+    Physics with rotating boxes in LOCAL coordinates.
+    Ball positions are in LOCAL space (centered at world center).
+    Collision uses dot product to rotate ball into box-aligned space.
+    """
     tid = wp.tid()
 
     # Load
@@ -65,30 +80,45 @@ def physics_step(
     r = radius[tid]
     wid = world_id[tid]
 
-    # Integrate
+    # Integrate in local space
     px = pos_x[tid] + vx * dt
     py = pos_y[tid] + vy * dt
 
-    # Get per-world bounds
-    wall_min_x = world_min_x[wid]
-    wall_max_x = world_max_x[wid]
-    wall_min_y = world_min_y[wid]
-    wall_max_y = world_max_y[wid]
+    # Get per-world bounds and rotation
+    hw = world_half_w[wid]
+    hh = world_half_h[wid]
+    cos_a = world_cos[wid]
+    sin_a = world_sin[wid]
 
-    # Collide walls
-    if px - r < wall_min_x:
-        px = wall_min_x + r
-        vx = -vx
-    elif px + r > wall_max_x:
-        px = wall_max_x - r
-        vx = -vx
+    # Transform ball position to BOX-ALIGNED space (rotate by -angle)
+    # This is the inverse rotation: rotate ball coords as if box is axis-aligned
+    local_x = px * cos_a + py * sin_a
+    local_y = -px * sin_a + py * cos_a
 
-    if py - r < wall_min_y:
-        py = wall_min_y + r
-        vy = -vy
-    elif py + r > wall_max_y:
-        py = wall_max_y - r
-        vy = -vy
+    # Also transform velocity to box-aligned space
+    local_vx = vx * cos_a + vy * sin_a
+    local_vy = -vx * sin_a + vy * cos_a
+
+    # Collision in axis-aligned space (simple AABB)
+    if local_x - r < -hw:
+        local_x = -hw + r
+        local_vx = -local_vx
+    elif local_x + r > hw:
+        local_x = hw - r
+        local_vx = -local_vx
+
+    if local_y - r < -hh:
+        local_y = -hh + r
+        local_vy = -local_vy
+    elif local_y + r > hh:
+        local_y = hh - r
+        local_vy = -local_vy
+
+    # Transform back to LOCAL world space (rotate by +angle)
+    px = local_x * cos_a - local_y * sin_a
+    py = local_x * sin_a + local_y * cos_a
+    vx = local_vx * cos_a - local_vy * sin_a
+    vy = local_vx * sin_a + local_vy * cos_a
 
     # Store
     pos_x[tid] = px
@@ -98,17 +128,84 @@ def physics_step(
 
 
 @wp.kernel
-def pack_positions_for_render(
+def local_to_global_render(
     pos_x: wp.array(dtype=float),
     pos_y: wp.array(dtype=float),
+    world_id: wp.array(dtype=int),
+    # Per-world center in global pixels
+    world_center_x: wp.array(dtype=float),
+    world_center_y: wp.array(dtype=float),
     scale: float,
     out_positions: wp.array(dtype=wp.vec3),
 ):
-    """Pack 2D positions into vec3 for render_points (on GPU, no copy)."""
+    """Transform LOCAL positions (centered at 0,0) to GLOBAL render positions."""
     tid = wp.tid()
-    world_x = pos_x[tid] * scale
-    world_z = -pos_y[tid] * scale
-    out_positions[tid] = wp.vec3(world_x, 0.0, world_z)
+    wid = world_id[tid]
+
+    # Local position + world center = global position
+    global_x = (pos_x[tid] + world_center_x[wid]) * scale
+    global_z = -(pos_y[tid] + world_center_y[wid]) * scale
+
+    out_positions[tid] = wp.vec3(global_x, 0.0, global_z)
+
+
+@wp.kernel
+def update_rotation(
+    world_angle: wp.array(dtype=float),
+    world_rot_speed: wp.array(dtype=float),
+    world_cos: wp.array(dtype=float),
+    world_sin: wp.array(dtype=float),
+    dt: float,
+):
+    """Update per-world rotation angles and precompute cos/sin."""
+    wid = wp.tid()
+    angle = world_angle[wid] + world_rot_speed[wid] * dt
+    world_angle[wid] = angle
+    world_cos[wid] = wp.cos(angle)
+    world_sin[wid] = wp.sin(angle)
+
+
+@wp.kernel
+def compute_wall_transforms(
+    world_center_x: wp.array(dtype=float),
+    world_center_y: wp.array(dtype=float),
+    world_angle: wp.array(dtype=float),
+    wall_local_x: wp.array(dtype=float),
+    wall_local_y: wp.array(dtype=float),
+    scale: float,
+    out_transforms: wp.array(dtype=wp.transform),
+):
+    """Compute wall body transforms from world rotation."""
+    wall_id = wp.tid()
+    wid = wall_id // 4  # 4 walls per world
+
+    # Get world center and rotation
+    cx = world_center_x[wid]
+    cy = world_center_y[wid]
+    angle = world_angle[wid]
+
+    # Get wall's local offset from world center
+    local_x = wall_local_x[wall_id]
+    local_y = wall_local_y[wall_id]
+
+    # Rotate wall position around world center
+    cos_a = wp.cos(angle)
+    sin_a = wp.sin(angle)
+    rotated_x = local_x * cos_a - local_y * sin_a
+    rotated_y = local_x * sin_a + local_y * cos_a
+
+    # Global position in render coords
+    global_x = (cx + rotated_x) * scale
+    global_z = -(cy + rotated_y) * scale
+
+    # Rotation quaternion (around Y axis) - same angle as position rotation
+    qw = wp.cos(angle / 2.0)
+    qy = wp.sin(angle / 2.0)
+
+    out_transforms[wall_id] = wp.transform(
+        wp.vec3(global_x, 0.0, global_z),
+        wp.quat(0.0, qy, 0.0, qw)
+    )
 
 
 # =============================================================================
@@ -116,7 +213,7 @@ def pack_positions_for_render(
 # =============================================================================
 
 renderer = warp.render.OpenGLRenderer(
-    title="64 Worlds - Zero-Copy GPU",
+    title="64 Worlds - Rotating Boxes",
     screen_width=WIDTH,
     screen_height=HEIGHT,
     vsync=False,
@@ -127,48 +224,52 @@ renderer = warp.render.OpenGLRenderer(
 )
 
 # Camera to see all 64 worlds
-# Full grid spans [0, WIDTH] x [0, HEIGHT] in pixels -> [0, 19.2] x [0, -10.8] in world
 center_x = (WIDTH / 2) * SCALE
 center_z = -(HEIGHT / 2) * SCALE
 camera_height = 15.0
 
 renderer.camera_pos = (center_x, camera_height, center_z)
-# Slight tilt to avoid degenerate normalize in pyglet (straight down causes div-by-zero)
 renderer.camera_front = (0.0, -0.9999, -0.0001)
 renderer.camera_up = (0.0, 0.0001, -0.9999)
 
 print(f"Camera pos: {renderer.camera_pos}")
 print(f"{NUM_WORLDS} worlds ({GRID_COLS}x{GRID_ROWS}), {BALLS_PER_WORLD} balls each = {TOTAL_BALLS} total balls")
+print("Physics: LOCAL coordinates + rotating boxes")
 
 
 # =============================================================================
-# Create Walls with Body Transforms (for GPU-accelerated updates)
+# Create Walls with Body Transforms
 # =============================================================================
 
 wall_color = (0.4, 0.4, 0.5)
 NUM_WALLS = NUM_WORLDS * 4  # 4 walls per world
 
-# Register bodies for each wall (one body per wall for independent animation)
+# Register bodies for each wall
 wall_bodies = []
 for i in range(NUM_WALLS):
     body_id = renderer.register_body(f"wall_body_{i}")
     wall_bodies.append(body_id)
 
-# Per-world bounds for physics (will be copied to GPU)
-np_world_min_x = np.zeros(NUM_WORLDS, dtype=np.float32)
-np_world_max_x = np.zeros(NUM_WORLDS, dtype=np.float32)
-np_world_min_y = np.zeros(NUM_WORLDS, dtype=np.float32)
-np_world_max_y = np.zeros(NUM_WORLDS, dtype=np.float32)
+# Per-world data for physics (LOCAL coordinates, centered at origin)
+np_world_half_w = np.zeros(NUM_WORLDS, dtype=np.float32)   # Half-width
+np_world_half_h = np.zeros(NUM_WORLDS, dtype=np.float32)   # Half-height
+np_world_center_x = np.zeros(NUM_WORLDS, dtype=np.float32)  # Center X (global pixels)
+np_world_center_y = np.zeros(NUM_WORLDS, dtype=np.float32)  # Center Y (global pixels)
+np_world_angle = np.zeros(NUM_WORLDS, dtype=np.float32)     # Rotation angle
+np_world_rot_speed = np.array(world_rot_speed, dtype=np.float32)
 
-# Build wall data and create shapes attached to bodies
-wall_extents = []  # Store extents for each wall
-wall_transforms = []  # Initial transforms (pos, rot as quaternion)
+# Per-wall local offsets (from world center)
+np_wall_local_x = np.zeros(NUM_WALLS, dtype=np.float32)
+np_wall_local_y = np.zeros(NUM_WALLS, dtype=np.float32)
+
+# Build wall data
+wall_extents = []
 
 for wid in range(NUM_WORLDS):
     col = wid % GRID_COLS
     row = wid // GRID_COLS
 
-    # Tile center in pixel coords
+    # Tile center in global pixel coords
     tile_cx = (col + 0.5) * TILE_WIDTH
     tile_cy = (row + 0.5) * TILE_HEIGHT
 
@@ -176,41 +277,41 @@ for wid in range(NUM_WORLDS):
     box_w = TILE_WIDTH * world_scale_x[wid]
     box_h = TILE_HEIGHT * world_scale_y[wid]
 
-    # Box bounds in pixel coords
-    box_min_x = tile_cx - box_w / 2
-    box_max_x = tile_cx + box_w / 2
-    box_min_y = tile_cy - box_h / 2
-    box_max_y = tile_cy + box_h / 2
+    # Store world center and half-sizes (inner, accounting for wall thickness)
+    inner_half_w = (box_w - 2 * WALL_THICKNESS) / 2
+    inner_half_h = (box_h - 2 * WALL_THICKNESS) / 2
+    np_world_half_w[wid] = inner_half_w
+    np_world_half_h[wid] = inner_half_h
+    np_world_center_x[wid] = tile_cx
+    np_world_center_y[wid] = tile_cy
 
-    # Store bounds for physics (inner edge, accounting for wall thickness)
-    np_world_min_x[wid] = box_min_x + WALL_THICKNESS
-    np_world_max_x[wid] = box_max_x - WALL_THICKNESS
-    np_world_min_y[wid] = box_min_y + WALL_THICKNESS
-    np_world_max_y[wid] = box_max_y - WALL_THICKNESS
+    # Half sizes for wall placement (from center)
+    outer_half_w = box_w / 2
+    outer_half_h = box_h / 2
 
     # 4 walls per world: bottom, top, left, right
+    # Local offsets from world center
     wall_specs = [
-        (tile_cx, box_min_y + WALL_THICKNESS/2, box_w, WALL_THICKNESS),  # bottom
-        (tile_cx, box_max_y - WALL_THICKNESS/2, box_w, WALL_THICKNESS),  # top
-        (box_min_x + WALL_THICKNESS/2, tile_cy, WALL_THICKNESS, box_h),  # left
-        (box_max_x - WALL_THICKNESS/2, tile_cy, WALL_THICKNESS, box_h),  # right
+        (0.0, -outer_half_h + WALL_THICKNESS/2, box_w, WALL_THICKNESS),  # bottom
+        (0.0, outer_half_h - WALL_THICKNESS/2, box_w, WALL_THICKNESS),   # top
+        (-outer_half_w + WALL_THICKNESS/2, 0.0, WALL_THICKNESS, box_h),  # left
+        (outer_half_w - WALL_THICKNESS/2, 0.0, WALL_THICKNESS, box_h),   # right
     ]
 
-    for cx, cy, w, h in wall_specs:
+    for i, (lx, ly, w, h) in enumerate(wall_specs):
+        wall_idx = wid * 4 + i
+        np_wall_local_x[wall_idx] = lx
+        np_wall_local_y[wall_idx] = ly
+
         extents = (w * SCALE / 2, 0.1, h * SCALE / 2)
         wall_extents.append(extents)
 
-        # Transform: position in world coords
-        pos = (cx * SCALE, 0.0, -cy * SCALE)
-        rot = (0.0, 0.0, 0.0, 1.0)  # Identity quaternion
-        wall_transforms.append((*pos, *rot))  # 7 floats: px, py, pz, qx, qy, qz, qw
-
-# Create wall shapes attached to their bodies
+# Create wall shapes (initial position at origin, body transform will position them)
 renderer.begin_frame(0.0)
 for i in range(NUM_WALLS):
     renderer.render_box(
         name=f"wall_{i}",
-        pos=(0.0, 0.0, 0.0),  # Local origin - body transform positions it
+        pos=(0.0, 0.0, 0.0),
         rot=(0.0, 0.0, 0.0, 1.0),
         extents=wall_extents[i],
         color=wall_color,
@@ -218,16 +319,23 @@ for i in range(NUM_WALLS):
     )
 renderer.end_frame()
 
-# Create GPU arrays for body transforms and world bounds
-body_transforms = wp.array(wall_transforms, dtype=wp.transform, device="cuda")
-gpu_world_min_x = wp.array(np_world_min_x, dtype=float, device="cuda")
-gpu_world_max_x = wp.array(np_world_max_x, dtype=float, device="cuda")
-gpu_world_min_y = wp.array(np_world_min_y, dtype=float, device="cuda")
-gpu_world_max_y = wp.array(np_world_max_y, dtype=float, device="cuda")
+# Create GPU arrays
+gpu_world_half_w = wp.array(np_world_half_w, dtype=float, device="cuda")
+gpu_world_half_h = wp.array(np_world_half_h, dtype=float, device="cuda")
+gpu_world_center_x = wp.array(np_world_center_x, dtype=float, device="cuda")
+gpu_world_center_y = wp.array(np_world_center_y, dtype=float, device="cuda")
+gpu_world_angle = wp.array(np_world_angle, dtype=float, device="cuda")
+gpu_world_rot_speed = wp.array(np_world_rot_speed, dtype=float, device="cuda")
+gpu_world_cos = wp.ones(NUM_WORLDS, dtype=float, device="cuda")  # cos(0) = 1
+gpu_world_sin = wp.zeros(NUM_WORLDS, dtype=float, device="cuda")  # sin(0) = 0
+
+gpu_wall_local_x = wp.array(np_wall_local_x, dtype=float, device="cuda")
+gpu_wall_local_y = wp.array(np_wall_local_y, dtype=float, device="cuda")
+body_transforms = wp.zeros(NUM_WALLS, dtype=wp.transform, device="cuda")
 
 
 # =============================================================================
-# Create Balls on GPU
+# Create Balls on GPU (LOCAL coordinates, centered at origin)
 # =============================================================================
 
 ball_pos_x = wp.zeros(TOTAL_BALLS, dtype=float, device="cuda")
@@ -237,7 +345,7 @@ ball_vel_y = wp.zeros(TOTAL_BALLS, dtype=float, device="cuda")
 ball_radius = wp.zeros(TOTAL_BALLS, dtype=float, device="cuda")
 ball_world_id = wp.zeros(TOTAL_BALLS, dtype=int, device="cuda")
 
-# Initialize ball data
+# Initialize ball data in LOCAL coordinates (centered at 0,0)
 np_pos_x = np.zeros(TOTAL_BALLS, dtype=np.float32)
 np_pos_y = np.zeros(TOTAL_BALLS, dtype=np.float32)
 np_vel_x = np.zeros(TOTAL_BALLS, dtype=np.float32)
@@ -247,18 +355,17 @@ np_world_id = np.zeros(TOTAL_BALLS, dtype=np.int32)
 np_colors = []
 
 for wid in range(NUM_WORLDS):
-    # Use precomputed per-world bounds
-    min_x = np_world_min_x[wid]
-    max_x = np_world_max_x[wid]
-    min_y = np_world_min_y[wid]
-    max_y = np_world_max_y[wid]
+    # LOCAL bounds: (-half_w, -half_h) to (half_w, half_h)
+    hw = np_world_half_w[wid]
+    hh = np_world_half_h[wid]
 
     for i in range(BALLS_PER_WORLD):
         idx = wid * BALLS_PER_WORLD + i
         r = random.uniform(BALL_RADIUS_MIN, BALL_RADIUS_MAX)
 
-        np_pos_x[idx] = random.uniform(min_x + r, max_x - r)
-        np_pos_y[idx] = random.uniform(min_y + r, max_y - r)
+        # Position in LOCAL coords (centered at origin)
+        np_pos_x[idx] = random.uniform(-hw + r, hw - r)
+        np_pos_y[idx] = random.uniform(-hh + r, hh - r)
         np_vel_x[idx] = random.uniform(-200, 200)
         np_vel_y[idx] = random.uniform(-200, 200)
         np_radius[idx] = r
@@ -295,16 +402,30 @@ if RENDER_ENABLED:
         dt = now - last_time
         last_time = now
 
-        # GPU physics (single fused kernel)
-        wp.launch(physics_step, dim=TOTAL_BALLS,
+        # Update world rotations
+        wp.launch(update_rotation, dim=NUM_WORLDS,
+                  inputs=[gpu_world_angle, gpu_world_rot_speed, gpu_world_cos, gpu_world_sin, dt],
+                  device="cuda")
+
+        # GPU physics with rotating boxes
+        wp.launch(physics_step_rotating, dim=TOTAL_BALLS,
                   inputs=[ball_pos_x, ball_pos_y, ball_vel_x, ball_vel_y, ball_radius, ball_world_id,
-                          gpu_world_min_x, gpu_world_max_x, gpu_world_min_y, gpu_world_max_y, dt], device="cuda")
+                          gpu_world_half_w, gpu_world_half_h, gpu_world_cos, gpu_world_sin, dt],
+                  device="cuda")
 
-        # Pack for rendering (GPU, no copy)
-        wp.launch(pack_positions_for_render, dim=TOTAL_BALLS,
-                  inputs=[ball_pos_x, ball_pos_y, SCALE, render_positions], device="cuda")
+        # Transform LOCAL -> GLOBAL for rendering
+        wp.launch(local_to_global_render, dim=TOTAL_BALLS,
+                  inputs=[ball_pos_x, ball_pos_y, ball_world_id,
+                          gpu_world_center_x, gpu_world_center_y, SCALE, render_positions],
+                  device="cuda")
 
-        # Update wall body transforms (GPU kernel - no Python loop!)
+        # Compute wall transforms (rotation + position)
+        wp.launch(compute_wall_transforms, dim=NUM_WALLS,
+                  inputs=[gpu_world_center_x, gpu_world_center_y, gpu_world_angle,
+                          gpu_wall_local_x, gpu_wall_local_y, SCALE, body_transforms],
+                  device="cuda")
+
+        # Update wall body transforms
         renderer.update_body_transforms(body_transforms)
 
         renderer.begin_frame(t)
@@ -329,21 +450,29 @@ if RENDER_ENABLED:
 else:
     # Benchmark mode - physics only
     print(f"\n=== BENCHMARK MODE: {BENCHMARK_FRAMES} frames, {TOTAL_BALLS} balls ===")
-    dt = 1.0 / 60.0  # Fixed timestep
+    dt = 1.0 / 60.0
 
     # Warm-up
     for _ in range(10):
-        wp.launch(physics_step, dim=TOTAL_BALLS,
+        wp.launch(update_rotation, dim=NUM_WORLDS,
+                  inputs=[gpu_world_angle, gpu_world_rot_speed, gpu_world_cos, gpu_world_sin, dt],
+                  device="cuda")
+        wp.launch(physics_step_rotating, dim=TOTAL_BALLS,
                   inputs=[ball_pos_x, ball_pos_y, ball_vel_x, ball_vel_y, ball_radius, ball_world_id,
-                          gpu_world_min_x, gpu_world_max_x, gpu_world_min_y, gpu_world_max_y, dt], device="cuda")
+                          gpu_world_half_w, gpu_world_half_h, gpu_world_cos, gpu_world_sin, dt],
+                  device="cuda")
     wp.synchronize()
 
     # Timed run
     start = time.perf_counter()
     for _ in range(BENCHMARK_FRAMES):
-        wp.launch(physics_step, dim=TOTAL_BALLS,
+        wp.launch(update_rotation, dim=NUM_WORLDS,
+                  inputs=[gpu_world_angle, gpu_world_rot_speed, gpu_world_cos, gpu_world_sin, dt],
+                  device="cuda")
+        wp.launch(physics_step_rotating, dim=TOTAL_BALLS,
                   inputs=[ball_pos_x, ball_pos_y, ball_vel_x, ball_vel_y, ball_radius, ball_world_id,
-                          gpu_world_min_x, gpu_world_max_x, gpu_world_min_y, gpu_world_max_y, dt], device="cuda")
+                          gpu_world_half_w, gpu_world_half_h, gpu_world_cos, gpu_world_sin, dt],
+                  device="cuda")
     wp.synchronize()
     elapsed = time.perf_counter() - start
 
