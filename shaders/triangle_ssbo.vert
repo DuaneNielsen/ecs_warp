@@ -31,20 +31,15 @@ void main() {
     // Apply scale and position in original coordinate space
     vec2 pos = vertices[gl_VertexIndex] * inst.scale + inst.position;
 
-    // Map to quadrant based on world_id:
-    // world_id 0: top-left     (-1 to 0, -1 to 0 in Vulkan coords)
-    // world_id 1: top-right    (0 to 1, -1 to 0)
-    // world_id 2: bottom-left  (-1 to 0, 0 to 1)
-    // world_id 3: bottom-right (0 to 1, 0 to 1)
-
+    // Map to 4x4 grid based on world_id (0-15)
     uint wid = uint(inst.world_id);
-    float col = float(wid & 1u);   // 0 or 1
-    float row = float(wid >> 1u);  // 0 or 1
+    float col = float(wid & 3u);   // 0, 1, 2, or 3
+    float row = float(wid >> 2u);  // 0, 1, 2, or 3
 
-    // Scale to half size and offset to quadrant
-    pos = pos * 0.5;
-    pos.x += col - 0.5;  // -0.5 for col 0, +0.5 for col 1
-    pos.y += row - 0.5;  // -0.5 for row 0, +0.5 for row 1
+    // Scale to quarter size and offset to cell
+    pos = pos * 0.25;
+    pos.x += (col - 1.5) * 0.5;  // -0.75, -0.25, +0.25, +0.75
+    pos.y += (row - 1.5) * 0.5;  // -0.75, -0.25, +0.25, +0.75
 
     gl_Position = vec4(pos, 0.0, 1.0);
     fragColor = inst.color;

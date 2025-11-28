@@ -6,7 +6,7 @@ Systems contain the logic that operates on entities with specific components.
 
 from ecs import System
 from components import Position, Velocity, Health, Name, Color, Scale, Renderable, WorldId
-from config import WIDTH, HEIGHT
+from config import WIDTH, HEIGHT, NUM_WORLDS
 from timer import timer
 
 
@@ -80,25 +80,25 @@ class RenderSystem(System):
         # White color for boundaries
         r, g, b, a = 1.0, 1.0, 1.0, 1.0
         # Thin triangles along edges (using small scale)
-        line_scale = 0.02
+        line_scale = 0.015
 
-        for world_id in range(4):
+        for world_id in range(NUM_WORLDS):
             wid = float(world_id)
             # Create border markers at the corners and edges of each viewport
-            # These will be transformed by the shader to the correct quadrant
+            # These will be transformed by the shader to the correct cell
 
             # Top edge - line of triangles
             for x in range(-10, 11, 2):
-                boundaries.append((x * 0.1, 0.95, line_scale, line_scale, r, g, b, a, wid))
+                boundaries.append((x * 0.1, 0.92, line_scale, line_scale, r, g, b, a, wid))
             # Bottom edge
             for x in range(-10, 11, 2):
-                boundaries.append((x * 0.1, -0.95, line_scale, line_scale, r, g, b, a, wid))
+                boundaries.append((x * 0.1, -0.92, line_scale, line_scale, r, g, b, a, wid))
             # Left edge
             for y in range(-10, 11, 2):
-                boundaries.append((-0.95, y * 0.1, line_scale, line_scale, r, g, b, a, wid))
+                boundaries.append((-0.92, y * 0.1, line_scale, line_scale, r, g, b, a, wid))
             # Right edge
             for y in range(-10, 11, 2):
-                boundaries.append((0.95, y * 0.1, line_scale, line_scale, r, g, b, a, wid))
+                boundaries.append((0.92, y * 0.1, line_scale, line_scale, r, g, b, a, wid))
 
         return boundaries
 
