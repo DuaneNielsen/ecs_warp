@@ -113,36 +113,48 @@ def pack_positions_for_render(
 # =============================================================================
 
 renderer = warp.render.OpenGLRenderer(
-    title="16 Worlds - Zero-Copy GPU",
+    title="64 Worlds - Zero-Copy GPU",
     screen_width=WIDTH,
     screen_height=HEIGHT,
-    vsync=True,
+    vsync=False,
     draw_grid=False,
     draw_axis=False,
     show_info=True,
     background_color=(0.1, 0.1, 0.15),
 )
 
-# Camera to see all 16 worlds
+# Camera to see all 64 worlds
 # Full grid spans [0, WIDTH] x [0, HEIGHT] in pixels -> [0, 19.2] x [0, -10.8] in world
 center_x = (WIDTH / 2) * SCALE
 center_z = -(HEIGHT / 2) * SCALE
 camera_height = 15.0
 
 renderer.camera_pos = (center_x, camera_height, center_z)
-renderer.camera_front = (0.0, -1.0, 0.0)
-renderer.camera_up = (0.0, 0.0, -1.0)
+# Slight tilt to avoid degenerate normalize in pyglet (straight down causes div-by-zero)
+renderer.camera_front = (0.0, -0.9999, -0.0001)
+renderer.camera_up = (0.0, 0.0001, -0.9999)
 
 print(f"Camera pos: {renderer.camera_pos}")
 print(f"{NUM_WORLDS} worlds ({GRID_COLS}x{GRID_ROWS}), {BALLS_PER_WORLD} balls each = {TOTAL_BALLS} total balls")
 
 
 # =============================================================================
-# Create Walls for Each World
+# Create Walls with Body Transforms (for GPU-accelerated updates)
 # =============================================================================
 
-walls = []
 wall_color = (0.4, 0.4, 0.5)
+NUM_WALLS = NUM_WORLDS * 4  # 4 walls per world
+
+# Register bodies for each wall (one body per wall for independent animation)
+wall_bodies = []
+for i in range(NUM_WALLS):
+    body_id = renderer.register_body(f"wall_body_{i}")
+    wall_bodies.append(body_id)
+
+# Build wall data and create shapes attached to bodies
+# Walls are created at origin, body transform positions them
+wall_extents = []  # Store extents for each wall
+wall_transforms = []  # Initial transforms (pos, rot as quaternion)
 
 for wid in range(NUM_WORLDS):
     col = wid % GRID_COLS
@@ -150,14 +162,40 @@ for wid in range(NUM_WORLDS):
     ox = col * TILE_WIDTH
     oy = row * TILE_HEIGHT
 
-    # Bottom wall
-    walls.append((ox + TILE_WIDTH/2, oy + WALL_THICKNESS/2, TILE_WIDTH, WALL_THICKNESS, wall_color))
-    # Top wall
-    walls.append((ox + TILE_WIDTH/2, oy + TILE_HEIGHT - WALL_THICKNESS/2, TILE_WIDTH, WALL_THICKNESS, wall_color))
-    # Left wall
-    walls.append((ox + WALL_THICKNESS/2, oy + TILE_HEIGHT/2, WALL_THICKNESS, TILE_HEIGHT, wall_color))
-    # Right wall
-    walls.append((ox + TILE_WIDTH - WALL_THICKNESS/2, oy + TILE_HEIGHT/2, WALL_THICKNESS, TILE_HEIGHT, wall_color))
+    # 4 walls per world: bottom, top, left, right
+    wall_specs = [
+        (ox + TILE_WIDTH/2, oy + WALL_THICKNESS/2, TILE_WIDTH, WALL_THICKNESS),
+        (ox + TILE_WIDTH/2, oy + TILE_HEIGHT - WALL_THICKNESS/2, TILE_WIDTH, WALL_THICKNESS),
+        (ox + WALL_THICKNESS/2, oy + TILE_HEIGHT/2, WALL_THICKNESS, TILE_HEIGHT),
+        (ox + TILE_WIDTH - WALL_THICKNESS/2, oy + TILE_HEIGHT/2, WALL_THICKNESS, TILE_HEIGHT),
+    ]
+
+    for cx, cy, w, h in wall_specs:
+        wall_idx = len(wall_extents)
+        extents = (w * SCALE / 2, 0.1, h * SCALE / 2)
+        wall_extents.append(extents)
+
+        # Transform: position in world coords
+        pos = (cx * SCALE, 0.0, -cy * SCALE)
+        rot = (0.0, 0.0, 0.0, 1.0)  # Identity quaternion
+        wall_transforms.append((*pos, *rot))  # 7 floats: px, py, pz, qx, qy, qz, qw
+
+# Create wall shapes attached to their bodies
+# Shapes are at local origin (0,0,0), body transform moves them
+renderer.begin_frame(0.0)
+for i in range(NUM_WALLS):
+    renderer.render_box(
+        name=f"wall_{i}",
+        pos=(0.0, 0.0, 0.0),  # Local origin - body transform positions it
+        rot=(0.0, 0.0, 0.0, 1.0),
+        extents=wall_extents[i],
+        color=wall_color,
+        parent_body=f"wall_body_{i}",
+    )
+renderer.end_frame()
+
+# Create GPU array for body transforms
+body_transforms = wp.array(wall_transforms, dtype=wp.transform, device="cuda")
 
 
 # =============================================================================
@@ -218,20 +256,11 @@ render_radii = (np_radius * SCALE).tolist()
 import time
 
 if RENDER_ENABLED:
-    # Render walls once (they're static)
-    renderer.begin_frame(0.0)
-    for i, (cx, cy, w, h, color) in enumerate(walls):
-        renderer.render_box(
-            name=f"wall_{i}",
-            pos=(cx * SCALE, 0.0, -cy * SCALE),
-            rot=(0.0, 0.0, 0.0, 1.0),
-            extents=(w * SCALE / 2, 0.1, h * SCALE / 2),
-            color=color,
-        )
-    renderer.end_frame()
-
     last_time = time.perf_counter()
     t = 0.0
+    frame_count = 0
+    fps_timer = time.perf_counter()
+
     while renderer.is_running():
         now = time.perf_counter()
         dt = now - last_time
@@ -246,9 +275,12 @@ if RENDER_ENABLED:
         wp.launch(pack_positions_for_render, dim=TOTAL_BALLS,
                   inputs=[ball_pos_x, ball_pos_y, SCALE, render_positions], device="cuda")
 
+        # Update wall body transforms (GPU kernel - no Python loop!)
+        renderer.update_body_transforms(body_transforms)
+
         renderer.begin_frame(t)
 
-        # Render balls - zero-copy (walls already rendered once, stay visible)
+        # Render balls - zero-copy
         renderer.render_points(
             name="balls",
             points=render_positions,
@@ -258,6 +290,13 @@ if RENDER_ENABLED:
 
         renderer.end_frame()
         t += 1.0 / 60.0
+
+        # FPS counter
+        frame_count += 1
+        if now - fps_timer >= 1.0:
+            print(f"FPS: {frame_count}")
+            frame_count = 0
+            fps_timer = now
 else:
     # Benchmark mode - physics only
     print(f"\n=== BENCHMARK MODE: {BENCHMARK_FRAMES} frames, {TOTAL_BALLS} balls ===")
