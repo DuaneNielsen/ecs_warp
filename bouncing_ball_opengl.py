@@ -25,10 +25,11 @@ TILE_HEIGHT = HEIGHT // GRID_ROWS  # 135
 WALL_THICKNESS = 3.0
 SCALE = 0.01  # 1 pixel = 0.01 world units
 
-BALLS_PER_WORLD = 16
+BALLS_PER_WORLD = 32
 TOTAL_BALLS = NUM_WORLDS * BALLS_PER_WORLD
-BALL_RADIUS_MIN = 4.0
-BALL_RADIUS_MAX = 12.0
+
+# Quantized ball radii (4 sizes to share sphere geometry)
+BALL_RADII = [4.0, 6.0, 8.0, 10.0]
 
 # Random scale factors for each world (0.4 to 0.9 of tile size)
 WORLD_SCALE_MIN = 0.4
@@ -185,7 +186,7 @@ def compute_ball_transforms_local(
 # =============================================================================
 
 renderer = warp.render.OpenGLRenderer(
-    title="64 Worlds - Tiled Rendering",
+    title="64 Worlds (8x8) - Tiled Rendering - 2048 balls",
     screen_width=WIDTH,
     screen_height=HEIGHT,
     vsync=False,
@@ -286,7 +287,7 @@ for wid in range(NUM_WORLDS):
 
     for i in range(BALLS_PER_WORLD):
         idx = wid * BALLS_PER_WORLD + i
-        r = random.uniform(BALL_RADIUS_MIN, BALL_RADIUS_MAX)
+        r = random.choice(BALL_RADII)  # Quantized radius for geometry sharing
         np_pos_x[idx] = random.uniform(-hw + r, hw - r)
         np_pos_y[idx] = random.uniform(-hh + r, hh - r)
         np_vel_x[idx] = random.uniform(-200, 200)
@@ -368,6 +369,44 @@ renderer.setup_tiled_rendering(
 )
 
 print(f"Tiled rendering: {GRID_COLS}x{GRID_ROWS} tiles, {TILE_WIDTH}x{TILE_HEIGHT} each")
+
+
+# =============================================================================
+# Tile Border Rendering
+# =============================================================================
+
+import pyglet
+from pyglet import shapes
+
+# Create a batch for efficient rendering
+border_batch = pyglet.graphics.Batch()
+border_lines = []
+
+# Create border lines
+border_color = (80, 80, 100)  # Dark gray-blue
+line_thickness = 2
+
+# Vertical lines
+for col in range(GRID_COLS + 1):
+    x = col * TILE_WIDTH
+    line = shapes.Line(x, 0, x, HEIGHT, thickness=line_thickness, color=border_color, batch=border_batch)
+    border_lines.append(line)
+
+# Horizontal lines
+for row in range(GRID_ROWS + 1):
+    y = row * TILE_HEIGHT
+    line = shapes.Line(0, y, WIDTH, y, thickness=line_thickness, color=border_color, batch=border_batch)
+    border_lines.append(line)
+
+def draw_tile_borders():
+    """Draw borders around each tile viewport."""
+    import pyglet.gl as gl
+    # Reset viewport to full screen for 2D overlay
+    gl.glViewport(0, 0, WIDTH, HEIGHT)
+    border_batch.draw()
+
+# Register the callback
+renderer.render_2d_callbacks.append(draw_tile_borders)
 
 
 # =============================================================================
