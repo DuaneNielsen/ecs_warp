@@ -7,5 +7,6 @@ Systems are Warp kernels that process all entities in parallel.
 
 from .world import WarpWorld
 from .components import ComponentArrays
+from .renderer import WarpRenderer
 
-__all__ = ['WarpWorld', 'ComponentArrays']
+__all__ = ['WarpWorld', 'ComponentArrays', 'WarpRenderer']
