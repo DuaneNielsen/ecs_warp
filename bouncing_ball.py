@@ -23,8 +23,9 @@ from systems import RenderSystem
 from renderer import VulkanRenderer
 
 
-# Ball radius in pixels (for collision detection)
-BALL_RADIUS = 20.0
+# Ball radius range in pixels (for collision detection)
+BALL_RADIUS_MIN = 10.0
+BALL_RADIUS_MAX = 40.0
 
 # Number of balls per world
 BALLS_PER_WORLD = 32
@@ -193,20 +194,25 @@ def main():
         # Create boundary walls
         total_walls += create_boundary_walls(world, world_id)
 
-        # Create balls
+        # Create balls with varying sizes
         for _ in range(BALLS_PER_WORLD):
+            # Random radius for this ball
+            radius = random.uniform(BALL_RADIUS_MIN, BALL_RADIUS_MAX)
+            # Scale proportional to radius (0.08 scale = 20px radius)
+            scale = radius * 0.004
+
             ball_entity = world.create_entity()
             world.add_component(ball_entity, WorldId(world_id))
             world.add_component(ball_entity, Position(
-                random.uniform(BALL_RADIUS + WALL_THICKNESS, WIDTH - BALL_RADIUS - WALL_THICKNESS),
-                random.uniform(BALL_RADIUS + WALL_THICKNESS, HEIGHT - BALL_RADIUS - WALL_THICKNESS)
+                random.uniform(radius + WALL_THICKNESS, WIDTH - radius - WALL_THICKNESS),
+                random.uniform(radius + WALL_THICKNESS, HEIGHT - radius - WALL_THICKNESS)
             ))
             world.add_component(ball_entity, Velocity(
                 random.uniform(-300, 300),
                 random.uniform(-300, 300)
             ))
-            world.add_component(ball_entity, Ball(BALL_RADIUS))
-            world.add_component(ball_entity, Scale(0.08, 0.08))
+            world.add_component(ball_entity, Ball(radius))
+            world.add_component(ball_entity, Scale(scale, scale))
             world.add_component(ball_entity, Color(
                 random.uniform(0.3, 1.0),
                 random.uniform(0.3, 1.0),
