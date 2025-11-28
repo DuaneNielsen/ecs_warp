@@ -44,9 +44,101 @@ world_rot_speed = [random.uniform(ROTATION_SPEED_MIN, ROTATION_SPEED_MAX) * rand
                    for _ in range(NUM_WORLDS)]
 
 
+# Ball-ball collision parameters
+COLLISION_SPRING = 800.0   # Spring constant for repulsion
+COLLISION_DAMPING = 0.2    # Velocity damping on collision
+MAX_BALL_RADIUS = max(BALL_RADII)
+HASH_GRID_RADIUS = MAX_BALL_RADIUS * 2.5  # Query radius (sum of max radii + margin)
+
 # =============================================================================
 # Warp Kernels for GPU Physics (LOCAL COORDINATES + ROTATION)
 # =============================================================================
+
+@wp.kernel
+def pack_positions_2d_to_3d(
+    pos_x: wp.array(dtype=float),
+    pos_y: wp.array(dtype=float),
+    world_id: wp.array(dtype=int),
+    out_pos: wp.array(dtype=wp.vec3),
+    world_separation: float,
+):
+    """Pack 2D positions into vec3 for HashGrid. Z separates worlds."""
+    tid = wp.tid()
+    out_pos[tid] = wp.vec3(pos_x[tid], pos_y[tid], float(world_id[tid]) * world_separation)
+
+
+@wp.kernel
+def ball_ball_collision(
+    grid: wp.uint64,
+    positions: wp.array(dtype=wp.vec3),
+    vel_x: wp.array(dtype=float),
+    vel_y: wp.array(dtype=float),
+    radius: wp.array(dtype=float),
+    world_id: wp.array(dtype=int),
+    spring_k: float,
+    damping: float,
+    query_radius: float,
+    dt: float,
+):
+    """Apply spring repulsion between overlapping balls."""
+    tid = wp.tid()
+
+    pos = positions[tid]
+    r1 = radius[tid]
+    wid1 = world_id[tid]
+    vx1 = vel_x[tid]
+    vy1 = vel_y[tid]
+
+    # Accumulate velocity change
+    dvx = float(0.0)
+    dvy = float(0.0)
+
+    # Query neighbors in hash grid
+    query = wp.hash_grid_query(grid, pos, query_radius)
+    index = int(0)
+
+    while wp.hash_grid_query_next(query, index):
+        if index != tid:
+            wid2 = world_id[index]
+            # Only interact within same world
+            if wid1 == wid2:
+                other_pos = positions[index]
+                r2 = radius[index]
+
+                # 2D distance (ignore Z which is world separation)
+                dx = pos[0] - other_pos[0]
+                dy = pos[1] - other_pos[1]
+                dist_sq = dx * dx + dy * dy
+                min_dist = r1 + r2
+
+                if dist_sq < min_dist * min_dist and dist_sq > 0.0:
+                    dist = wp.sqrt(dist_sq)
+                    # Overlap amount
+                    overlap = min_dist - dist
+
+                    # Normalized direction (from other to self)
+                    nx = dx / dist
+                    ny = dy / dist
+
+                    # Spring repulsion force
+                    force = spring_k * overlap
+
+                    # Relative velocity along collision normal
+                    vx2 = vel_x[index]
+                    vy2 = vel_y[index]
+                    rel_vn = (vx1 - vx2) * nx + (vy1 - vy2) * ny
+
+                    # Add damping if approaching
+                    if rel_vn < 0.0:
+                        force = force - damping * rel_vn * spring_k * 0.1
+
+                    # Apply impulse (divide by 2 since both balls process this)
+                    dvx = dvx + nx * force * dt * 0.5
+                    dvy = dvy + ny * force * dt * 0.5
+
+    vel_x[tid] = vx1 + dvx
+    vel_y[tid] = vy1 + dvy
+
 
 @wp.kernel
 def physics_step_rotating(
@@ -434,6 +526,12 @@ ball_world_id = wp.array(np_world_id, dtype=int, device="cuda")
 TOTAL_BODIES = NUM_WALLS + TOTAL_BALLS
 all_transforms = wp.zeros(TOTAL_BODIES, dtype=wp.transform, device="cuda")
 
+# HashGrid for ball-ball collision detection
+# World separation in Z ensures balls from different worlds don't collide
+WORLD_SEPARATION = 1000.0  # Large Z gap between worlds
+hash_grid = wp.HashGrid(dim_x=128, dim_y=128, dim_z=NUM_WORLDS, device="cuda")
+ball_positions_3d = wp.zeros(TOTAL_BALLS, dtype=wp.vec3, device="cuda")
+
 
 # =============================================================================
 # Main Loop
@@ -456,10 +554,26 @@ while renderer.is_running():
               inputs=[gpu_world_angle, gpu_world_rot_speed, gpu_world_cos, gpu_world_sin, dt],
               device="cuda")
 
-    # Physics
+    # Physics - wall collisions
     wp.launch(physics_step_rotating, dim=TOTAL_BALLS,
               inputs=[ball_pos_x, ball_pos_y, ball_vel_x, ball_vel_y, ball_radius, ball_world_id,
                       gpu_world_half_w, gpu_world_half_h, gpu_world_cos, gpu_world_sin, dt],
+              device="cuda")
+
+    # Ball-ball collisions using HashGrid
+    # Pack 2D positions into vec3 (Z = world_id * separation to isolate worlds)
+    wp.launch(pack_positions_2d_to_3d, dim=TOTAL_BALLS,
+              inputs=[ball_pos_x, ball_pos_y, ball_world_id, ball_positions_3d, WORLD_SEPARATION],
+              device="cuda")
+
+    # Build hash grid from current positions
+    hash_grid.build(ball_positions_3d, HASH_GRID_RADIUS)
+
+    # Apply spring repulsion between overlapping balls
+    wp.launch(ball_ball_collision, dim=TOTAL_BALLS,
+              inputs=[hash_grid.id, ball_positions_3d, ball_vel_x, ball_vel_y,
+                      ball_radius, ball_world_id, COLLISION_SPRING, COLLISION_DAMPING,
+                      HASH_GRID_RADIUS, dt],
               device="cuda")
 
     # Compute transforms in LOCAL space (walls first, then balls)
