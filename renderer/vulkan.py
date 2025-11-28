@@ -298,9 +298,9 @@ class VulkanRenderer:
         # Load SSBO shaders (reads instance data from storage buffer)
         path = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         shader_path = os.path.join(path, "shaders")
-        with open(os.path.join(shader_path, "triangle_ssbo_vert.spv"), 'rb') as f:
+        with open(os.path.join(shader_path, "circle_ssbo_vert.spv"), 'rb') as f:
             vert_code = f.read()
-        with open(os.path.join(shader_path, "triangle_ssbo_frag.spv"), 'rb') as f:
+        with open(os.path.join(shader_path, "circle_ssbo_frag.spv"), 'rb') as f:
             frag_code = f.read()
 
         vert_module = vkCreateShaderModule(self.device, VkShaderModuleCreateInfo(
@@ -390,7 +390,13 @@ class VulkanRenderer:
         color_blend_attachment = VkPipelineColorBlendAttachmentState(
             colorWriteMask=VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
                           VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT,
-            blendEnable=VK_FALSE)
+            blendEnable=VK_TRUE,
+            srcColorBlendFactor=VK_BLEND_FACTOR_SRC_ALPHA,
+            dstColorBlendFactor=VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+            colorBlendOp=VK_BLEND_OP_ADD,
+            srcAlphaBlendFactor=VK_BLEND_FACTOR_ONE,
+            dstAlphaBlendFactor=VK_BLEND_FACTOR_ZERO,
+            alphaBlendOp=VK_BLEND_OP_ADD)
 
         color_blending = VkPipelineColorBlendStateCreateInfo(
             sType=VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
@@ -556,9 +562,9 @@ class VulkanRenderer:
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
             self.pipeline_layout, 0, 1, [self.descriptor_sets[frame_idx]], 0, None)
 
-        # Draw instances from storage buffer
+        # Draw instances from storage buffer (6 vertices = quad for circles)
         if self.instance_count > 0:
-            vkCmdDraw(cmd, 3, self.instance_count, 0, 0)
+            vkCmdDraw(cmd, 6, self.instance_count, 0, 0)
 
         vkCmdEndRenderPass(cmd)
         vkEndCommandBuffer(cmd)
