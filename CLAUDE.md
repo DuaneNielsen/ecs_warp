@@ -23,9 +23,3 @@ Vulkan-based ECS renderer with multi-world support (16 worlds in 4x4 grid at 192
 ### Shaders (`shaders/`)
 - `shaders/triangle_ssbo.vert` - Vertex shader: reads SSBO, maps world_id to 4x4 grid
 - `shaders/triangle_ssbo.frag` - Fragment shader: clips fragments to viewport bounds
-
-### Legacy/Reference
-- `ecs.py` - Simple dict-based ECS (non-archetype reference)
-- `archetype_ecs.py` - Standalone archetype ECS (duplicate)
-- `shaders/triangle_push.*` - Push constant approach (slower)
-- `shaders/triangle_instanced.*` - Vertex attribute instancing (unused)
