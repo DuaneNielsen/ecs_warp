@@ -100,7 +100,7 @@ class VulkanRenderer:
             float_array[base + 6] = inst[6]   # b
             float_array[base + 7] = inst[7]   # a
             float_array[base + 8] = inst[8]   # world_id
-            float_array[base + 9] = 0.0       # padding
+            float_array[base + 9] = inst[9] if len(inst) > 9 else 0.0  # shape (0=tri, 1=quad)
             float_array[base + 10] = 0.0      # padding
             float_array[base + 11] = 0.0      # padding
 
@@ -298,9 +298,9 @@ class VulkanRenderer:
         # Load SSBO shaders (reads instance data from storage buffer)
         path = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         shader_path = os.path.join(path, "shaders")
-        with open(os.path.join(shader_path, "circle_ssbo_vert.spv"), 'rb') as f:
+        with open(os.path.join(shader_path, "triangle_ssbo_vert.spv"), 'rb') as f:
             vert_code = f.read()
-        with open(os.path.join(shader_path, "circle_ssbo_frag.spv"), 'rb') as f:
+        with open(os.path.join(shader_path, "triangle_ssbo_frag.spv"), 'rb') as f:
             frag_code = f.read()
 
         vert_module = vkCreateShaderModule(self.device, VkShaderModuleCreateInfo(

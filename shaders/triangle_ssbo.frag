@@ -2,6 +2,8 @@
 
 layout(location = 0) in vec4 fragColor;
 layout(location = 1) flat in uint fragWorldId;
+layout(location = 2) in vec2 fragUV;      // For circle calculation (-1 to 1)
+layout(location = 3) flat in uint fragShape;  // 0=tri, 1=quad, 2=circle
 
 layout(location = 0) out vec4 outColor;
 
@@ -29,5 +31,17 @@ void main() {
         discard;
     }
 
-    outColor = fragColor;
+    // For circles, discard pixels outside radius
+    if (fragShape == 2u) {
+        float dist = length(fragUV);
+        if (dist > 1.0) {
+            discard;
+        }
+        // Smooth edge (anti-aliasing)
+        float alpha = 1.0 - smoothstep(0.95, 1.0, dist);
+        outColor = vec4(fragColor.rgb, fragColor.a * alpha);
+    } else {
+        // Triangle or quad - solid color
+        outColor = fragColor;
+    }
 }

@@ -5,7 +5,7 @@ Systems contain the logic that operates on entities with specific components.
 """
 
 from ecs import System
-from components import Position, Velocity, Health, Name, Color, Scale, Renderable, WorldId
+from components import Position, Velocity, Health, Name, Color, Scale, Renderable, WorldId, Shape
 from config import WIDTH, HEIGHT, NUM_WORLDS
 from timer import timer
 
@@ -135,8 +135,12 @@ class RenderSystem(System):
             world_id_comp = self.world.get_component(entity, WorldId)
             world_id = float(world_id_comp.value) if world_id_comp else 0.0
 
-            # Instance data: (x, y, scale_x, scale_y, r, g, b, a, world_id)
-            instances.append((ndc_x, ndc_y, scale_x, scale_y, r, g, b, a, world_id))
+            # Get shape type (0=triangle, 1=quad)
+            shape_comp = self.world.get_component(entity, Shape)
+            shape_type = float(shape_comp.type) if shape_comp else 0.0
+
+            # Instance data: (x, y, scale_x, scale_y, r, g, b, a, world_id, shape)
+            instances.append((ndc_x, ndc_y, scale_x, scale_y, r, g, b, a, world_id, shape_type))
 
         # Add boundary markers for debugging
         if self.show_boundaries:

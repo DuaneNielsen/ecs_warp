@@ -63,6 +63,19 @@ class Renderable:
     visible: bool = True
 
 
+class ShapeType:
+    """Shape type constants for rendering."""
+    TRIANGLE = 0
+    QUAD = 1
+    CIRCLE = 2
+
+
+@dataclass
+class Shape:
+    """Shape type for rendering."""
+    type: int = ShapeType.TRIANGLE
+
+
 # =============================================================================
 # World Components
 # =============================================================================
@@ -97,3 +110,27 @@ class Name:
 
     def __repr__(self):
         return f"Name('{self.value}')"
+
+
+# =============================================================================
+# Physics Components
+# =============================================================================
+
+@dataclass
+class Ball:
+    """Marks an entity as a ball with collision radius."""
+    radius: float = 20.0
+
+    def __repr__(self):
+        return f"Ball(radius={self.radius})"
+
+
+@dataclass
+class Wall:
+    """A solid wall for collision. Position is the center."""
+    width: float = 100.0
+    height: float = 10.0
+    rotation: float = 0.0  # Radians, 0 = axis-aligned
+
+    def __repr__(self):
+        return f"Wall({self.width}x{self.height}, rot={self.rotation:.2f})"
