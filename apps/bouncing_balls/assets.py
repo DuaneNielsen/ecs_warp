@@ -29,23 +29,6 @@ def create_ball_assets(
     return ball_assets
 
 
-def create_wall_asset(library: AssetLibrary) -> int:
-    """
-    Create a base box asset for walls.
-
-    Note: Each wall instance will have unique extents, so we create
-    individual assets per wall in the simulation. This is a placeholder.
-
-    Args:
-        library: AssetLibrary to register asset with
-
-    Returns:
-        Asset ID for the wall base asset
-    """
-    asset = library.create_box("wall_base", extents=(1.0, 10.0, 1.0))
-    return asset.id
-
-
 def create_wall_instance_asset(
     library: AssetLibrary,
     name: str,
