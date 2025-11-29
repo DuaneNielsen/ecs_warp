@@ -3,12 +3,13 @@
 ECS Bouncing Balls Demo
 
 Demonstrates the ECS framework with a physics simulation.
+Run with: python -m ecs.apps.bouncing_balls
 """
 
 import time
 import warp as wp
 
-from ecs.apps.bouncing_balls import BouncingBallsSimulation, SimulationConfig
+from .simulation import BouncingBallsSimulation, SimulationConfig
 
 # Initialize Warp
 wp.init()

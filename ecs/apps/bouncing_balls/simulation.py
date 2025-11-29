@@ -23,6 +23,7 @@ from .components import (
 from .archetypes import BALL_ARCHETYPE, WALL_ARCHETYPE
 from .systems import RotationSystem, PhysicsSystem, CollisionSystem
 from .view import BouncingBallsView
+from .assets import create_ball_assets, create_wall_instance_asset
 
 
 @dataclass
@@ -115,18 +116,10 @@ class BouncingBallsSimulation:
 
     def _create_assets(self) -> None:
         """Create reusable assets for balls and walls."""
-        cfg = self.config
         self.assets = AssetLibrary()
 
         # Create sphere assets for each ball radius
-        for radius in cfg.ball_radii:
-            asset = self.assets.create_sphere(f"ball_r{radius}", radius=radius)
-            self._ball_assets[radius] = asset.id
-
-        # Create a single box asset for walls (extents set per-instance isn't supported,
-        # so we'll create wall assets dynamically per unique size)
-        # For simplicity, we'll use a unit box and scale via extents
-        self._wall_asset_id = self.assets.create_box("wall", extents=(1.0, 0.1, 1.0)).id
+        self._ball_assets = create_ball_assets(self.assets, self.config.ball_radii)
 
     def _create_world(self) -> None:
         """Create the ECS world and register archetypes."""
@@ -284,10 +277,10 @@ class BouncingBallsSimulation:
 
         for i, (wid, extents) in enumerate(self._wall_data):
             # Create a unique box asset for this wall's extents
-            wall_asset = self.assets.create_box(f"wall_{i}", extents=extents)
-            self.renderer.register_asset(wall_asset, color=wall_color)
+            wall_asset_id = create_wall_instance_asset(self.assets, f"wall_{i}", extents)
+            self.renderer.register_asset(self.assets[wall_asset_id], color=wall_color)
             instance_ids = self.renderer.create_instances(
-                wall_asset.id, count=1, tile_id=wid, colors=[wall_color]
+                wall_asset_id, count=1, tile_id=wid, colors=[wall_color]
             )
             np_wall_instance_id[i] = instance_ids[0]
 
