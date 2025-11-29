@@ -79,12 +79,10 @@ class OpenGLRenderer:
         vsync: bool = False,
         background_color: Tuple[float, float, float] = (0.1, 0.1, 0.15),
         tile_config: Optional[TileConfig] = None,
-        camera_height: float = 5.0,
-        scale: float = 1.0,
+        camera_height: float = 500.0,
     ):
         self.width = width
         self.height = height
-        self.scale = scale
         self.camera_height = camera_height
         self.tile_config = tile_config
 
@@ -109,6 +107,7 @@ class OpenGLRenderer:
             vsync=vsync,
             draw_grid=False,
             draw_axis=False,
+            draw_sky=False,
             show_info=True,
             background_color=background_color,
         )
@@ -170,18 +169,19 @@ class OpenGLRenderer:
             up=PyVec3(0.0, 0.0, 1.0),
         )).flatten()
 
+        # Projection matches physics coordinates (tile dimensions = physics units)
         if self.tile_config:
             tc = self.tile_config
-            half_w = (tc.tile_width / 2) * self.scale * 1.1
-            half_h = (tc.tile_height / 2) * self.scale * 1.1
+            half_w = (tc.tile_width / 2) * 1.1
+            half_h = (tc.tile_height / 2) * 1.1
         else:
-            half_w = (self.width / 2) * self.scale * 1.1
-            half_h = (self.height / 2) * self.scale * 1.1
+            half_w = (self.width / 2) * 1.1
+            half_h = (self.height / 2) * 1.1
 
         self._proj_matrix = np.array(PyMat4.orthogonal_projection(
             left=-half_w, right=half_w,
             bottom=-half_h, top=half_h,
-            z_near=0.1, z_far=100.0,
+            z_near=0.1, z_far=1000.0,
         )).flatten()
 
     def register_asset(
@@ -265,19 +265,18 @@ class OpenGLRenderer:
                 name=shape_name,
                 pos=(0.0, 0.0, 0.0),
                 rot=(0.0, 0.0, 0.0, 1.0),
-                radius=sphere.radius * self.scale,
+                radius=sphere.radius,
                 color=instance.color,
                 parent_body=instance.body_name,
             )
 
         elif asset.asset_type == AssetType.BOX:
             box = asset  # type: BoxAsset
-            scaled_extents = tuple(e * self.scale for e in box.extents)
             self._renderer.render_box(
                 name=shape_name,
                 pos=(0.0, 0.0, 0.0),
                 rot=(0.0, 0.0, 0.0, 1.0),
-                extents=scaled_extents,
+                extents=box.extents,
                 color=instance.color,
                 parent_body=instance.body_name,
             )
@@ -289,7 +288,7 @@ class OpenGLRenderer:
                 name=shape_name,
                 pos=(0.0, 0.0, 0.0),
                 rot=(0.0, 0.0, 0.0, 1.0),
-                extents=(plane.width * self.scale / 2, 0.01, plane.height * self.scale / 2),
+                extents=(plane.width / 2, 0.01, plane.height / 2),
                 color=instance.color,
                 parent_body=instance.body_name,
             )

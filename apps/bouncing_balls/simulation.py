@@ -3,6 +3,7 @@ Bouncing Balls - Simulation
 
 Main orchestration using the ECS framework with asset-based rendering.
 Physics operates directly on the shared transforms array.
+All coordinates in physics units - no scale conversion.
 """
 
 from dataclasses import dataclass
@@ -34,7 +35,6 @@ class SimulationConfig:
     grid_rows: int = 8
     screen_width: int = 1920
     screen_height: int = 1080
-    scale: float = 0.01
     wall_thickness: float = 3.0
     balls_per_world: int = 32
     ball_radii: Tuple[float, ...] = (4.0, 6.0, 8.0, 10.0)
@@ -54,6 +54,8 @@ class BouncingBallsSimulation:
     - Assets: sphere/box primitives registered in AssetLibrary
     - Systems: physics operates directly on shared transforms array
     - Renderer: draws asset instances at transforms (generic)
+
+    All coordinates are in physics units (derived from tile pixel dimensions).
     """
 
     def __init__(self, config: Optional[SimulationConfig] = None):
@@ -64,7 +66,7 @@ class BouncingBallsSimulation:
         self.assets: Optional[AssetLibrary] = None
         self.renderer: Optional[OpenGLRenderer] = None
 
-        # Computed values
+        # Computed values (in physics units, derived from pixel dimensions)
         self.tile_width = self.config.screen_width // self.config.grid_cols
         self.tile_height = self.config.screen_height // self.config.grid_rows
         self.total_balls = self.config.num_worlds * self.config.balls_per_world
@@ -81,7 +83,7 @@ class BouncingBallsSimulation:
         # Shared transform buffer (used by physics and renderer)
         self._transforms: Optional[wp.array] = None
 
-        # Initial ball positions (physics units, for setting up transforms)
+        # Initial ball positions for setting up transforms
         self._ball_initial_positions: List[Tuple[float, float]] = []
 
     def initialize(self) -> None:
@@ -226,7 +228,7 @@ class BouncingBallsSimulation:
                 np_wall_extent_h[wall_idx] = h
                 np_wall_world_id[wall_idx] = wid
 
-                # Store extents in physics units (renderer will scale)
+                # Store extents in physics units
                 self._wall_data.append((wid, (w / 2, 10.0, h / 2)))
 
         walls.set_data("local_offset_x", np_wall_local_x)
@@ -253,7 +255,6 @@ class BouncingBallsSimulation:
             height=cfg.screen_height,
             title=f"ECS Bouncing Balls - {cfg.num_worlds} Worlds, {self.total_balls} Balls",
             tile_config=tile_config,
-            scale=cfg.scale,
         )
 
         # Register assets with renderer
@@ -300,7 +301,6 @@ class BouncingBallsSimulation:
 
     def _initialize_transforms(self) -> None:
         """Set initial ball positions in the transforms array."""
-        cfg = self.config
         balls = self.world.get_archetype("ball")
 
         # Get instance IDs
@@ -311,11 +311,9 @@ class BouncingBallsSimulation:
 
         for i, (px, py) in enumerate(self._ball_initial_positions):
             iid = instance_ids[i]
-            # Convert physics coords to render coords
-            render_x = px * cfg.scale
-            render_z = py * cfg.scale
             # Transform format: (px, py, pz, qx, qy, qz, qw)
-            transforms_np[iid] = (render_x, 0.0, render_z, 0.0, 0.0, 0.0, 1.0)
+            # 2D physics: X maps to X, Y maps to Z (Y is up in 3D)
+            transforms_np[iid] = (px, 0.0, py, 0.0, 0.0, 0.0, 1.0)
 
         # Copy back to GPU
         self._transforms = wp.array(transforms_np, dtype=wp.transform, device="cuda")
@@ -326,15 +324,12 @@ class BouncingBallsSimulation:
 
         self.world.add_system(RotationSystem(
             transforms=self._transforms,
-            scale=cfg.scale,
         ))
         self.world.add_system(PhysicsSystem(
             transforms=self._transforms,
-            scale=cfg.scale,
         ))
         self.world.add_system(CollisionSystem(
             transforms=self._transforms,
-            scale=cfg.scale,
             num_balls=self.total_balls,
             num_worlds=cfg.num_worlds,
             spring_k=cfg.spring_k,

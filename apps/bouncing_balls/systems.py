@@ -22,10 +22,9 @@ class RotationSystem(System):
     name = "rotation"
     components = set()
 
-    def __init__(self, transforms: wp.array, scale: float, device: str = "cuda"):
+    def __init__(self, transforms: wp.array, device: str = "cuda"):
         super().__init__(device)
         self.transforms = transforms
-        self.scale = scale
 
     def run(self, world: "World", dt: float) -> None:
         world_data = world.get_resource_storage("world_data")
@@ -58,7 +57,6 @@ class RotationSystem(System):
                     world_data["world_angle"],
                     world_data["world_cos"],
                     world_data["world_sin"],
-                    self.scale,
                     self.transforms,
                 ],
                 device=self.device,
@@ -71,10 +69,9 @@ class PhysicsSystem(System):
     name = "physics"
     components = {"instance_id", "velocity_x", "velocity_y", "radius", "world_id"}
 
-    def __init__(self, transforms: wp.array, scale: float, device: str = "cuda"):
+    def __init__(self, transforms: wp.array, device: str = "cuda"):
         super().__init__(device)
         self.transforms = transforms
-        self.scale = scale
 
     def run(self, world: "World", dt: float) -> None:
         balls = world.get_archetype("ball")
@@ -93,7 +90,6 @@ class PhysicsSystem(System):
                 world_data["world_half_h"],
                 world_data["world_cos"],
                 world_data["world_sin"],
-                self.scale,
                 dt,
                 self.transforms,
             ],
@@ -110,7 +106,6 @@ class CollisionSystem(System):
     def __init__(
         self,
         transforms: wp.array,
-        scale: float,
         num_balls: int,
         num_worlds: int,
         spring_k: float = 800.0,
@@ -120,7 +115,6 @@ class CollisionSystem(System):
     ):
         super().__init__(device)
         self.transforms = transforms
-        self.scale = scale
         self.spring_k = spring_k
         self.damping = damping
         self.world_separation = 1000.0
@@ -140,7 +134,6 @@ class CollisionSystem(System):
             inputs=[
                 balls["instance_id"],
                 balls["world_id"],
-                self.scale,
                 self.world_separation,
                 self.transforms,
                 self.positions_3d,

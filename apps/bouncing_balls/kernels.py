@@ -3,6 +3,7 @@ Bouncing Balls - Warp Kernels
 
 GPU kernels for physics simulation.
 Physics operates directly on the transforms array (shared with renderer).
+All coordinates are in physics units (no scale conversion).
 """
 
 import warp as wp
@@ -33,7 +34,6 @@ def update_wall_transforms(
     world_angle: wp.array(dtype=float),
     world_cos: wp.array(dtype=float),
     world_sin: wp.array(dtype=float),
-    scale: float,
     transforms: wp.array(dtype=wp.transform),
 ):
     """Compute wall transforms from local offsets + world rotation."""
@@ -51,16 +51,12 @@ def update_wall_transforms(
     world_x = lx * cos_a - ly * sin_a
     world_y = lx * sin_a + ly * cos_a
 
-    # Scale to render coordinates
-    render_x = world_x * scale
-    render_z = world_y * scale
-
     # Quaternion for Y-axis rotation (negative for visual)
     qw = wp.cos(-angle / 2.0)
     qy = wp.sin(-angle / 2.0)
 
     transforms[iid] = wp.transform(
-        wp.vec3(render_x, 0.0, render_z),
+        wp.vec3(world_x, 0.0, world_y),
         wp.quat(0.0, qy, 0.0, qw)
     )
 
@@ -76,7 +72,6 @@ def physics_step(
     world_half_h: wp.array(dtype=float),
     world_cos: wp.array(dtype=float),
     world_sin: wp.array(dtype=float),
-    scale: float,
     dt: float,
     transforms: wp.array(dtype=wp.transform),
 ):
@@ -84,11 +79,11 @@ def physics_step(
     tid = wp.tid()
     iid = instance_id[tid]
 
-    # Read current position from transform (render coords → physics coords)
+    # Read current position from transform
     t = transforms[iid]
     pos = wp.transform_get_translation(t)
-    px = pos[0] / scale  # render → physics
-    py = pos[2] / scale  # Z in render = Y in physics
+    px = pos[0]  # X in 3D = X in 2D
+    py = pos[2]  # Z in 3D = Y in 2D
 
     vx = vel_x[tid]
     vy = vel_y[tid]
@@ -135,9 +130,9 @@ def physics_step(
     vel_x[tid] = vx
     vel_y[tid] = vy
 
-    # Write position to transform (physics → render coords)
+    # Write position to transform
     transforms[iid] = wp.transform(
-        wp.vec3(px * scale, 0.0, py * scale),
+        wp.vec3(px, 0.0, py),
         wp.quat(0.0, 0.0, 0.0, 1.0)
     )
 
@@ -146,7 +141,6 @@ def physics_step(
 def pack_positions_3d(
     instance_id: wp.array(dtype=int),
     world_id: wp.array(dtype=int),
-    scale: float,
     world_separation: float,
     transforms: wp.array(dtype=wp.transform),
     out_pos: wp.array(dtype=wp.vec3),
@@ -158,9 +152,9 @@ def pack_positions_3d(
     t = transforms[iid]
     pos = wp.transform_get_translation(t)
 
-    # Convert render coords to physics coords for collision
-    px = pos[0] / scale
-    py = pos[2] / scale
+    # X,Z from transform (Y is up)
+    px = pos[0]
+    py = pos[2]
 
     out_pos[tid] = wp.vec3(px, py, float(world_id[tid]) * world_separation)
 

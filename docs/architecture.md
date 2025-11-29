@@ -98,22 +98,20 @@ Asset types:
 
 ### Coordinate Systems
 
-Physics and rendering use different scales:
+Physics and rendering use the same coordinate system - no scale conversion needed:
 
-- **Physics units**: large values (e.g., -100 to 100)
-- **Render units**: small values (physics × scale, e.g., scale=0.01)
-
-Kernels handle the conversion:
+- **Units**: Derived from tile pixel dimensions (e.g., 240×135 for an 8×8 grid on 1920×1080)
+- **2D↔3D mapping**: X in 2D → X in 3D, Y in 2D → Z in 3D (Y is up in 3D)
 
 ```python
-# Reading from transform (render → physics)
+# Reading position from transform
 pos = wp.transform_get_translation(transforms[iid])
-px = pos[0] / scale
-py = pos[2] / scale  # Z in 3D = Y in 2D
+px = pos[0]  # X in 3D = X in 2D
+py = pos[2]  # Z in 3D = Y in 2D
 
-# Writing to transform (physics → render)
+# Writing position to transform
 transforms[iid] = wp.transform(
-    wp.vec3(px * scale, 0.0, py * scale),
+    wp.vec3(px, 0.0, py),
     wp.quat(...)
 )
 ```
@@ -190,9 +188,8 @@ instance_id = renderer.create_instance(enemy_asset, tile_id=0)
 4. **Write system** (if new behavior needed):
 ```python
 class EnemySystem(System):
-    def __init__(self, transforms, scale):
+    def __init__(self, transforms):
         self.transforms = transforms
-        self.scale = scale
 
     def run(self, world, dt):
         enemies = world.get_archetype("enemy")
