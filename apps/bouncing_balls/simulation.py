@@ -10,8 +10,8 @@ import random
 import numpy as np
 import warp as wp
 
-from ecs.core import World, AssetLibrary
-from ecs.renderer import OpenGLRenderer, TileConfig
+from core import World, AssetLibrary
+from renderer import OpenGLRenderer, TileConfig
 
 from .components import (
     POSITION_X, POSITION_Y, VELOCITY_X, VELOCITY_Y, RADIUS,

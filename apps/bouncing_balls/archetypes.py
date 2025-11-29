@@ -4,7 +4,7 @@ Bouncing Balls - Archetype Definitions
 Application-specific entity archetypes.
 """
 
-from ecs.core import Archetype
+from core import Archetype
 
 from .components import (
     POSITION_X, POSITION_Y, VELOCITY_X, VELOCITY_Y, RADIUS,

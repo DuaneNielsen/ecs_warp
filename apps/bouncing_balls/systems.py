@@ -8,12 +8,12 @@ Transform computation is handled by the View layer, not here.
 from typing import TYPE_CHECKING
 import warp as wp
 
-from ecs.core import System
+from core import System
 
 from . import kernels
 
 if TYPE_CHECKING:
-    from ecs.core import World
+    from core import World
 
 
 class RotationSystem(System):

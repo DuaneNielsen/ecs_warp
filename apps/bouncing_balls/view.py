@@ -7,7 +7,7 @@ This is app-specific: knows how balls/walls map to render transforms.
 
 import warp as wp
 
-from ecs.core import World
+from core import World
 
 
 # =============================================================================

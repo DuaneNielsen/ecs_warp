@@ -11,7 +11,7 @@ import numpy as np
 import warp as wp
 import warp.render
 
-from ecs.core.asset import (
+from core.asset import (
     Asset, AssetType, AssetLibrary,
     SphereAsset, BoxAsset, PlaneAsset, SpriteAsset, MeshAsset,
 )

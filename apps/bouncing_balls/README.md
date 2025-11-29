@@ -5,7 +5,7 @@ Physics simulation with balls bouncing inside rotating boxes.
 ## Run
 
 ```bash
-python -m ecs.apps.bouncing_balls
+python -m apps.bouncing_balls
 ```
 
 ## Features

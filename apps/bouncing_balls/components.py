@@ -4,7 +4,7 @@ Bouncing Balls - Component Definitions
 Application-specific components for the bouncing balls simulation.
 """
 
-from ecs.core import ComponentType
+from core import ComponentType
 
 # =============================================================================
 # Ball Components

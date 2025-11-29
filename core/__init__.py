@@ -5,7 +5,7 @@ Generic, reusable components for building GPU-accelerated ECS simulations.
 This module contains NO application-specific code.
 
 Usage:
-    from ecs.core import ComponentType, Archetype, System, World, AssetLibrary
+    from core import ComponentType, Archetype, System, World, AssetLibrary
 """
 
 from .component import ComponentType, ComponentStorage

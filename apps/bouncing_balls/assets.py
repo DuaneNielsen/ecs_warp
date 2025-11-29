@@ -5,7 +5,7 @@ Defines the visual assets (spheres for balls, boxes for walls).
 """
 
 from typing import Dict, Tuple
-from ecs.core import AssetLibrary
+from core import AssetLibrary
 
 
 def create_ball_assets(

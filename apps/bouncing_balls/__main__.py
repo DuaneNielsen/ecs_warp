@@ -3,7 +3,7 @@
 ECS Bouncing Balls Demo
 
 Demonstrates the ECS framework with a physics simulation.
-Run with: python -m ecs.apps.bouncing_balls
+Run with: python -m apps.bouncing_balls
 """
 
 import time
