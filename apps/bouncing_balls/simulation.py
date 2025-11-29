@@ -2,6 +2,7 @@
 Bouncing Balls - Simulation
 
 Main orchestration using the ECS framework with asset-based rendering.
+Physics operates directly on the shared transforms array.
 """
 
 from dataclasses import dataclass
@@ -14,15 +15,14 @@ from core import World, AssetLibrary
 from renderer import OpenGLRenderer, TileConfig
 
 from .components import (
-    POSITION_X, POSITION_Y, VELOCITY_X, VELOCITY_Y, RADIUS,
+    VELOCITY_X, VELOCITY_Y, RADIUS,
     LOCAL_OFFSET_X, LOCAL_OFFSET_Y, EXTENT_W, EXTENT_H,
-    WORLD_ID, COLOR_R, COLOR_G, COLOR_B, ASSET_ID, INSTANCE_ID,
+    WORLD_ID, COLOR_R, COLOR_G, COLOR_B, INSTANCE_ID,
     WORLD_HALF_W, WORLD_HALF_H, WORLD_ANGLE, WORLD_ROT_SPEED,
     WORLD_COS, WORLD_SIN,
 )
 from .archetypes import BALL_ARCHETYPE, WALL_ARCHETYPE
 from .systems import RotationSystem, PhysicsSystem, CollisionSystem
-from .view import BouncingBallsView
 from .assets import create_ball_assets, create_wall_instance_asset
 
 
@@ -50,10 +50,9 @@ class BouncingBallsSimulation:
     Bouncing balls simulation using the ECS framework.
 
     Architecture:
-    - ECS World: entities with position, velocity, asset_id, instance_id
+    - ECS World: entities with instance_id (index into transforms), velocity, etc.
     - Assets: sphere/box primitives registered in AssetLibrary
-    - Systems: physics and collision (game logic only)
-    - View: converts positions → transforms (presentation)
+    - Systems: physics operates directly on shared transforms array
     - Renderer: draws asset instances at transforms (generic)
     """
 
@@ -64,7 +63,6 @@ class BouncingBallsSimulation:
         self.world: Optional[World] = None
         self.assets: Optional[AssetLibrary] = None
         self.renderer: Optional[OpenGLRenderer] = None
-        self.view: Optional[BouncingBallsView] = None
 
         # Computed values
         self.tile_width = self.config.screen_width // self.config.grid_cols
@@ -79,10 +77,12 @@ class BouncingBallsSimulation:
 
         # Asset IDs (will be set during asset creation)
         self._ball_assets: Dict[float, int] = {}  # radius -> asset_id
-        self._wall_asset_id: int = 0
 
-        # Transform buffer
+        # Shared transform buffer (used by physics and renderer)
         self._transforms: Optional[wp.array] = None
+
+        # Initial ball positions (physics units, for setting up transforms)
+        self._ball_initial_positions: List[Tuple[float, float]] = []
 
     def initialize(self) -> None:
         """Initialize the entire simulation."""
@@ -91,8 +91,8 @@ class BouncingBallsSimulation:
         self._create_world()
         self._create_entities()
         self._create_renderer()
+        self._initialize_transforms()
         self._create_systems()
-        self._create_view()
 
     def _generate_world_configs(self) -> None:
         """Generate random configurations for each world."""
@@ -117,8 +117,6 @@ class BouncingBallsSimulation:
     def _create_assets(self) -> None:
         """Create reusable assets for balls and walls."""
         self.assets = AssetLibrary()
-
-        # Create sphere assets for each ball radius
         self._ball_assets = create_ball_assets(self.assets, self.config.ball_radii)
 
     def _create_world(self) -> None:
@@ -145,26 +143,24 @@ class BouncingBallsSimulation:
         world_data.set_data("world_sin", np.zeros(self.config.num_worlds, dtype=np.float32))
 
     def _create_entities(self) -> None:
-        """Create ball and wall entities with asset references."""
+        """Create ball and wall entities."""
         cfg = self.config
         balls = self.world.get_archetype("ball")
         walls = self.world.get_archetype("wall")
 
         # ----- Ball entity data -----
-        np_pos_x = np.zeros(self.total_balls, dtype=np.float32)
-        np_pos_y = np.zeros(self.total_balls, dtype=np.float32)
+        # Note: positions live in transforms, not in components
         np_vel_x = np.zeros(self.total_balls, dtype=np.float32)
         np_vel_y = np.zeros(self.total_balls, dtype=np.float32)
         np_radius = np.zeros(self.total_balls, dtype=np.float32)
         np_world_id = np.zeros(self.total_balls, dtype=np.int32)
-        np_asset_id = np.zeros(self.total_balls, dtype=np.int32)
-        np_instance_id = np.zeros(self.total_balls, dtype=np.int32)
         np_color_r = np.zeros(self.total_balls, dtype=np.float32)
         np_color_g = np.zeros(self.total_balls, dtype=np.float32)
         np_color_b = np.zeros(self.total_balls, dtype=np.float32)
 
-        # Store for renderer
+        # Store initial positions and ball data for renderer
         self._ball_data = []
+        self._ball_initial_positions = []
 
         idx = 0
         for wid in range(cfg.num_worlds):
@@ -173,13 +169,15 @@ class BouncingBallsSimulation:
                 r = random.choice(cfg.ball_radii)
                 color = (random.uniform(0.3, 1.0), random.uniform(0.3, 1.0), random.uniform(0.3, 1.0))
 
-                np_pos_x[idx] = random.uniform(-hw + r, hw - r)
-                np_pos_y[idx] = random.uniform(-hh + r, hh - r)
+                # Store initial position (will be written to transforms later)
+                px = random.uniform(-hw + r, hw - r)
+                py = random.uniform(-hh + r, hh - r)
+                self._ball_initial_positions.append((px, py))
+
                 np_vel_x[idx] = random.uniform(*cfg.velocity_range)
                 np_vel_y[idx] = random.uniform(*cfg.velocity_range)
                 np_radius[idx] = r
                 np_world_id[idx] = wid
-                np_asset_id[idx] = self._ball_assets[r]
                 np_color_r[idx] = color[0]
                 np_color_g[idx] = color[1]
                 np_color_b[idx] = color[2]
@@ -187,13 +185,10 @@ class BouncingBallsSimulation:
                 self._ball_data.append((wid, r, color))
                 idx += 1
 
-        balls.set_data("position_x", np_pos_x)
-        balls.set_data("position_y", np_pos_y)
         balls.set_data("velocity_x", np_vel_x)
         balls.set_data("velocity_y", np_vel_y)
         balls.set_data("radius", np_radius)
         balls.set_data("world_id", np_world_id)
-        balls.set_data("asset_id", np_asset_id)
         balls.set_data("color_r", np_color_r)
         balls.set_data("color_g", np_color_g)
         balls.set_data("color_b", np_color_b)
@@ -205,8 +200,6 @@ class BouncingBallsSimulation:
         np_wall_extent_w = np.zeros(self.total_walls, dtype=np.float32)
         np_wall_extent_h = np.zeros(self.total_walls, dtype=np.float32)
         np_wall_world_id = np.zeros(self.total_walls, dtype=np.int32)
-        np_wall_asset_id = np.zeros(self.total_walls, dtype=np.int32)
-        np_wall_instance_id = np.zeros(self.total_walls, dtype=np.int32)
 
         # Store for renderer
         self._wall_data = []
@@ -232,10 +225,8 @@ class BouncingBallsSimulation:
                 np_wall_extent_w[wall_idx] = w
                 np_wall_extent_h[wall_idx] = h
                 np_wall_world_id[wall_idx] = wid
-                np_wall_asset_id[wall_idx] = self._wall_asset_id
 
                 # Store extents in physics units (renderer will scale)
-                # Y extent (height) is 10 physics units -> 0.1 render units
                 self._wall_data.append((wid, (w / 2, 10.0, h / 2)))
 
         walls.set_data("local_offset_x", np_wall_local_x)
@@ -243,11 +234,10 @@ class BouncingBallsSimulation:
         walls.set_data("extent_w", np_wall_extent_w)
         walls.set_data("extent_h", np_wall_extent_h)
         walls.set_data("world_id", np_wall_world_id)
-        walls.set_data("asset_id", np_wall_asset_id)
         walls.set_count(self.total_walls)
 
     def _create_renderer(self) -> None:
-        """Create the generic renderer with assets."""
+        """Create the renderer and allocate shared transforms array."""
         cfg = self.config
 
         tile_config = TileConfig(
@@ -276,7 +266,6 @@ class BouncingBallsSimulation:
         np_wall_instance_id = np.zeros(self.total_walls, dtype=np.int32)
 
         for i, (wid, extents) in enumerate(self._wall_data):
-            # Create a unique box asset for this wall's extents
             wall_asset_id = create_wall_instance_asset(self.assets, f"wall_{i}", extents)
             self.renderer.register_asset(self.assets[wall_asset_id], color=wall_color)
             instance_ids = self.renderer.create_instances(
@@ -302,20 +291,50 @@ class BouncingBallsSimulation:
         # Finalize renderer setup
         self.renderer.finalize()
 
-        # Allocate transform buffer
+        # Allocate shared transform buffer
         self._transforms = wp.zeros(
             self.renderer.instance_count,
             dtype=wp.transform,
             device="cuda"
         )
 
+    def _initialize_transforms(self) -> None:
+        """Set initial ball positions in the transforms array."""
+        cfg = self.config
+        balls = self.world.get_archetype("ball")
+
+        # Get instance IDs
+        instance_ids = balls["instance_id"].numpy()
+
+        # Build initial transforms on CPU
+        transforms_np = self._transforms.numpy()
+
+        for i, (px, py) in enumerate(self._ball_initial_positions):
+            iid = instance_ids[i]
+            # Convert physics coords to render coords
+            render_x = px * cfg.scale
+            render_z = py * cfg.scale
+            # Transform format: (px, py, pz, qx, qy, qz, qw)
+            transforms_np[iid] = (render_x, 0.0, render_z, 0.0, 0.0, 0.0, 1.0)
+
+        # Copy back to GPU
+        self._transforms = wp.array(transforms_np, dtype=wp.transform, device="cuda")
+
     def _create_systems(self) -> None:
-        """Create ECS systems (game logic only, no transform systems)."""
+        """Create ECS systems with shared transforms."""
         cfg = self.config
 
-        self.world.add_system(RotationSystem())
-        self.world.add_system(PhysicsSystem())
+        self.world.add_system(RotationSystem(
+            transforms=self._transforms,
+            scale=cfg.scale,
+        ))
+        self.world.add_system(PhysicsSystem(
+            transforms=self._transforms,
+            scale=cfg.scale,
+        ))
         self.world.add_system(CollisionSystem(
+            transforms=self._transforms,
+            scale=cfg.scale,
             num_balls=self.total_balls,
             num_worlds=cfg.num_worlds,
             spring_k=cfg.spring_k,
@@ -323,20 +342,13 @@ class BouncingBallsSimulation:
             max_radius=max(cfg.ball_radii),
         ))
 
-    def _create_view(self) -> None:
-        """Create the presentation layer."""
-        self.view = BouncingBallsView(scale=self.config.scale)
-
     def step(self, dt: float) -> None:
         """Execute one simulation step."""
         self.world.step(dt)
 
     def render(self, time: float) -> None:
         """Render the current state."""
-        # View converts positions → transforms
-        self.view.update_transforms(self.world, self._transforms)
-
-        # Renderer draws asset instances at transforms
+        # Systems have already updated transforms - just render
         self.renderer.update_transforms(self._transforms)
         self.renderer.render(time)
 

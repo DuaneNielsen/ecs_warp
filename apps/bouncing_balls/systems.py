@@ -1,8 +1,8 @@
 """
 Bouncing Balls - ECS Systems
 
-Application-specific systems for game logic (physics and collision).
-Transform computation is handled by the View layer, not here.
+Application-specific systems for game logic.
+Physics operates directly on the shared transforms array.
 """
 
 from typing import TYPE_CHECKING
@@ -17,14 +17,21 @@ if TYPE_CHECKING:
 
 
 class RotationSystem(System):
-    """Updates world rotation angles."""
+    """Updates world rotation angles and wall transforms."""
 
     name = "rotation"
-    components = set()  # Operates on world resources, not entities
+    components = set()
+
+    def __init__(self, transforms: wp.array, scale: float, device: str = "cuda"):
+        super().__init__(device)
+        self.transforms = transforms
+        self.scale = scale
 
     def run(self, world: "World", dt: float) -> None:
         world_data = world.get_resource_storage("world_data")
+        walls = world.get_archetype("wall")
 
+        # Update world rotation angles
         wp.launch(
             kernels.update_rotation,
             dim=world_data.count,
@@ -38,12 +45,36 @@ class RotationSystem(System):
             device=self.device,
         )
 
+        # Update wall transforms from local offsets + world rotation
+        if walls.count > 0:
+            wp.launch(
+                kernels.update_wall_transforms,
+                dim=walls.count,
+                inputs=[
+                    walls["instance_id"],
+                    walls["local_offset_x"],
+                    walls["local_offset_y"],
+                    walls["world_id"],
+                    world_data["world_angle"],
+                    world_data["world_cos"],
+                    world_data["world_sin"],
+                    self.scale,
+                    self.transforms,
+                ],
+                device=self.device,
+            )
+
 
 class PhysicsSystem(System):
-    """Handles ball-wall collision physics."""
+    """Handles ball physics - reads/writes transforms directly."""
 
     name = "physics"
-    components = {"position_x", "position_y", "velocity_x", "velocity_y", "radius", "world_id"}
+    components = {"instance_id", "velocity_x", "velocity_y", "radius", "world_id"}
+
+    def __init__(self, transforms: wp.array, scale: float, device: str = "cuda"):
+        super().__init__(device)
+        self.transforms = transforms
+        self.scale = scale
 
     def run(self, world: "World", dt: float) -> None:
         balls = world.get_archetype("ball")
@@ -53,8 +84,7 @@ class PhysicsSystem(System):
             kernels.physics_step,
             dim=balls.count,
             inputs=[
-                balls["position_x"],
-                balls["position_y"],
+                balls["instance_id"],
                 balls["velocity_x"],
                 balls["velocity_y"],
                 balls["radius"],
@@ -63,7 +93,9 @@ class PhysicsSystem(System):
                 world_data["world_half_h"],
                 world_data["world_cos"],
                 world_data["world_sin"],
+                self.scale,
                 dt,
+                self.transforms,
             ],
             device=self.device,
         )
@@ -73,10 +105,12 @@ class CollisionSystem(System):
     """Handles ball-ball collisions using spatial hashing."""
 
     name = "collision"
-    components = {"position_x", "position_y", "velocity_x", "velocity_y", "radius", "world_id"}
+    components = {"instance_id", "velocity_x", "velocity_y", "radius", "world_id"}
 
     def __init__(
         self,
+        transforms: wp.array,
+        scale: float,
         num_balls: int,
         num_worlds: int,
         spring_k: float = 800.0,
@@ -85,6 +119,8 @@ class CollisionSystem(System):
         device: str = "cuda",
     ):
         super().__init__(device)
+        self.transforms = transforms
+        self.scale = scale
         self.spring_k = spring_k
         self.damping = damping
         self.world_separation = 1000.0
@@ -97,16 +133,17 @@ class CollisionSystem(System):
     def run(self, world: "World", dt: float) -> None:
         balls = world.get_archetype("ball")
 
-        # Pack 2D positions into 3D (Z separates worlds)
+        # Pack positions from transforms into 3D (Z separates worlds)
         wp.launch(
             kernels.pack_positions_3d,
             dim=balls.count,
             inputs=[
-                balls["position_x"],
-                balls["position_y"],
+                balls["instance_id"],
                 balls["world_id"],
-                self.positions_3d,
+                self.scale,
                 self.world_separation,
+                self.transforms,
+                self.positions_3d,
             ],
             device=self.device,
         )

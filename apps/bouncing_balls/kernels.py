@@ -2,6 +2,7 @@
 Bouncing Balls - Warp Kernels
 
 GPU kernels for physics simulation.
+Physics operates directly on the transforms array (shared with renderer).
 """
 
 import warp as wp
@@ -24,9 +25,49 @@ def update_rotation(
 
 
 @wp.kernel
+def update_wall_transforms(
+    instance_id: wp.array(dtype=int),
+    local_x: wp.array(dtype=float),
+    local_y: wp.array(dtype=float),
+    world_id: wp.array(dtype=int),
+    world_angle: wp.array(dtype=float),
+    world_cos: wp.array(dtype=float),
+    world_sin: wp.array(dtype=float),
+    scale: float,
+    transforms: wp.array(dtype=wp.transform),
+):
+    """Compute wall transforms from local offsets + world rotation."""
+    tid = wp.tid()
+    iid = instance_id[tid]
+    wid = world_id[tid]
+
+    lx = local_x[tid]
+    ly = local_y[tid]
+    cos_a = world_cos[wid]
+    sin_a = world_sin[wid]
+    angle = world_angle[wid]
+
+    # Rotate local offset by world angle
+    world_x = lx * cos_a - ly * sin_a
+    world_y = lx * sin_a + ly * cos_a
+
+    # Scale to render coordinates
+    render_x = world_x * scale
+    render_z = world_y * scale
+
+    # Quaternion for Y-axis rotation (negative for visual)
+    qw = wp.cos(-angle / 2.0)
+    qy = wp.sin(-angle / 2.0)
+
+    transforms[iid] = wp.transform(
+        wp.vec3(render_x, 0.0, render_z),
+        wp.quat(0.0, qy, 0.0, qw)
+    )
+
+
+@wp.kernel
 def physics_step(
-    pos_x: wp.array(dtype=float),
-    pos_y: wp.array(dtype=float),
+    instance_id: wp.array(dtype=int),
     vel_x: wp.array(dtype=float),
     vel_y: wp.array(dtype=float),
     radius: wp.array(dtype=float),
@@ -35,18 +76,28 @@ def physics_step(
     world_half_h: wp.array(dtype=float),
     world_cos: wp.array(dtype=float),
     world_sin: wp.array(dtype=float),
+    scale: float,
     dt: float,
+    transforms: wp.array(dtype=wp.transform),
 ):
-    """Physics step with rotating box collision in local coordinates."""
+    """Physics step with rotating box collision. Reads/writes transforms directly."""
     tid = wp.tid()
+    iid = instance_id[tid]
+
+    # Read current position from transform (render coords → physics coords)
+    t = transforms[iid]
+    pos = wp.transform_get_translation(t)
+    px = pos[0] / scale  # render → physics
+    py = pos[2] / scale  # Z in render = Y in physics
 
     vx = vel_x[tid]
     vy = vel_y[tid]
     r = radius[tid]
     wid = world_id[tid]
 
-    px = pos_x[tid] + vx * dt
-    py = pos_y[tid] + vy * dt
+    # Update position
+    px = px + vx * dt
+    py = py + vy * dt
 
     hw = world_half_w[wid]
     hh = world_half_h[wid]
@@ -80,23 +131,38 @@ def physics_step(
     vx = local_vx * cos_a - local_vy * sin_a
     vy = local_vx * sin_a + local_vy * cos_a
 
-    pos_x[tid] = px
-    pos_y[tid] = py
+    # Write back velocity
     vel_x[tid] = vx
     vel_y[tid] = vy
+
+    # Write position to transform (physics → render coords)
+    transforms[iid] = wp.transform(
+        wp.vec3(px * scale, 0.0, py * scale),
+        wp.quat(0.0, 0.0, 0.0, 1.0)
+    )
 
 
 @wp.kernel
 def pack_positions_3d(
-    pos_x: wp.array(dtype=float),
-    pos_y: wp.array(dtype=float),
+    instance_id: wp.array(dtype=int),
     world_id: wp.array(dtype=int),
-    out_pos: wp.array(dtype=wp.vec3),
+    scale: float,
     world_separation: float,
+    transforms: wp.array(dtype=wp.transform),
+    out_pos: wp.array(dtype=wp.vec3),
 ):
-    """Pack 2D positions into vec3 for HashGrid. Z separates worlds."""
+    """Pack positions from transforms into vec3 for HashGrid. Z separates worlds."""
     tid = wp.tid()
-    out_pos[tid] = wp.vec3(pos_x[tid], pos_y[tid], float(world_id[tid]) * world_separation)
+    iid = instance_id[tid]
+
+    t = transforms[iid]
+    pos = wp.transform_get_translation(t)
+
+    # Convert render coords to physics coords for collision
+    px = pos[0] / scale
+    py = pos[2] / scale
+
+    out_pos[tid] = wp.vec3(px, py, float(world_id[tid]) * world_separation)
 
 
 @wp.kernel
@@ -160,56 +226,3 @@ def ball_collision(
 
     vel_x[tid] = vx1 + dvx
     vel_y[tid] = vy1 + dvy
-
-
-@wp.kernel
-def compute_wall_transforms(
-    world_angle: wp.array(dtype=float),
-    wall_local_x: wp.array(dtype=float),
-    wall_local_y: wp.array(dtype=float),
-    wall_world_id: wp.array(dtype=int),
-    scale: float,
-    out_transforms: wp.array(dtype=wp.transform),
-):
-    """Compute wall transforms in local space."""
-    tid = wp.tid()
-    wid = wall_world_id[tid]
-
-    angle = world_angle[wid]
-    local_x = wall_local_x[tid]
-    local_y = wall_local_y[tid]
-
-    cos_a = wp.cos(angle)
-    sin_a = wp.sin(angle)
-    rotated_x = local_x * cos_a - local_y * sin_a
-    rotated_y = local_x * sin_a + local_y * cos_a
-
-    render_x = rotated_x * scale
-    render_z = rotated_y * scale
-
-    qw = wp.cos(-angle / 2.0)
-    qy = wp.sin(-angle / 2.0)
-
-    out_transforms[tid] = wp.transform(
-        wp.vec3(render_x, 0.0, render_z),
-        wp.quat(0.0, qy, 0.0, qw)
-    )
-
-
-@wp.kernel
-def compute_ball_transforms(
-    pos_x: wp.array(dtype=float),
-    pos_y: wp.array(dtype=float),
-    scale: float,
-    offset: int,
-    out_transforms: wp.array(dtype=wp.transform),
-):
-    """Compute ball transforms in local space."""
-    tid = wp.tid()
-    render_x = pos_x[tid] * scale
-    render_z = pos_y[tid] * scale
-
-    out_transforms[offset + tid] = wp.transform(
-        wp.vec3(render_x, 0.0, render_z),
-        wp.quat(0.0, 0.0, 0.0, 1.0)
-    )
