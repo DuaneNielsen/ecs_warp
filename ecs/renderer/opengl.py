@@ -1,0 +1,353 @@
+"""
+OpenGL Renderer
+
+Generic asset-based renderer using Warp's OpenGLRenderer.
+Draws asset instances at given transforms. No app-specific knowledge.
+"""
+
+from dataclasses import dataclass
+from typing import Dict, List, Tuple, Optional, Set
+import numpy as np
+import warp as wp
+import warp.render
+
+from ecs.core.asset import (
+    Asset, AssetType, AssetLibrary,
+    SphereAsset, BoxAsset, PlaneAsset, SpriteAsset, MeshAsset,
+)
+
+try:
+    import pyglet
+    from pyglet import shapes
+    from pyglet.math import Mat4 as PyMat4, Vec3 as PyVec3
+    HAS_PYGLET = True
+except ImportError:
+    HAS_PYGLET = False
+
+
+@dataclass
+class TileConfig:
+    """Configuration for tiled rendering."""
+    num_tiles: int
+    tile_width: int
+    tile_height: int
+    grid_cols: int
+    grid_rows: int
+    draw_borders: bool = True
+    border_color: Tuple[int, int, int] = (80, 80, 100)
+    border_thickness: int = 2
+
+
+@dataclass
+class Instance:
+    """A renderable instance (asset + transform slot)."""
+    instance_id: int
+    asset_id: int
+    body_name: str
+    color: Tuple[float, float, float]
+    tile_id: int  # Which tile this instance belongs to
+
+
+class OpenGLRenderer:
+    """
+    Generic asset-based renderer.
+
+    Usage:
+        renderer = OpenGLRenderer(width=1920, height=1080)
+
+        # Register assets
+        renderer.register_asset(sphere_asset, color=(1, 0, 0))
+        renderer.register_asset(box_asset, color=(0.5, 0.5, 0.5))
+
+        # Create instances (returns instance IDs)
+        ball_ids = renderer.create_instances(sphere_asset.id, count=100, tile_id=0)
+        wall_ids = renderer.create_instances(box_asset.id, count=4, tile_id=0)
+
+        # Finalize setup
+        renderer.finalize()
+
+        # Each frame:
+        renderer.update_transforms(transforms_gpu_array)
+        renderer.render(time)
+    """
+
+    def __init__(
+        self,
+        width: int = 1920,
+        height: int = 1080,
+        title: str = "ECS Renderer",
+        vsync: bool = False,
+        background_color: Tuple[float, float, float] = (0.1, 0.1, 0.15),
+        tile_config: Optional[TileConfig] = None,
+        camera_height: float = 5.0,
+        scale: float = 1.0,
+    ):
+        self.width = width
+        self.height = height
+        self.scale = scale
+        self.camera_height = camera_height
+        self.tile_config = tile_config
+
+        # Asset registry
+        self._assets: Dict[int, Asset] = {}
+        self._asset_colors: Dict[int, Tuple[float, float, float]] = {}
+
+        # Instance management
+        self._instances: List[Instance] = []
+        self._next_instance_id: int = 0
+        self._instance_ids_by_asset: Dict[int, List[int]] = {}
+        self._instance_ids_by_tile: Dict[int, List[int]] = {}
+
+        # Body names for transform updates
+        self._body_names: List[str] = []
+
+        # Warp renderer
+        self._renderer = warp.render.OpenGLRenderer(
+            title=title,
+            screen_width=width,
+            screen_height=height,
+            vsync=vsync,
+            draw_grid=False,
+            draw_axis=False,
+            show_info=True,
+            background_color=background_color,
+        )
+
+        # Tile border rendering
+        self._border_batch = None
+        self._border_lines = []
+
+        if tile_config and tile_config.draw_borders and HAS_PYGLET:
+            self._setup_tile_borders()
+
+        # View/projection setup
+        self._setup_camera()
+
+    def _setup_tile_borders(self) -> None:
+        """Create tile border lines."""
+        tc = self.tile_config
+        self._border_batch = pyglet.graphics.Batch()
+
+        # Vertical lines
+        for col in range(tc.grid_cols + 1):
+            x = col * tc.tile_width
+            line = shapes.Line(
+                x, 0, x, self.height,
+                thickness=tc.border_thickness,
+                color=tc.border_color,
+                batch=self._border_batch,
+            )
+            self._border_lines.append(line)
+
+        # Horizontal lines
+        for row in range(tc.grid_rows + 1):
+            y = row * tc.tile_height
+            line = shapes.Line(
+                0, y, self.width, y,
+                thickness=tc.border_thickness,
+                color=tc.border_color,
+                batch=self._border_batch,
+            )
+            self._border_lines.append(line)
+
+        self._renderer.render_2d_callbacks.append(self._draw_borders)
+
+    def _draw_borders(self) -> None:
+        """Draw tile borders."""
+        import pyglet.gl as gl
+        gl.glViewport(0, 0, self.width, self.height)
+        self._border_batch.draw()
+
+    def _setup_camera(self) -> None:
+        """Setup view and projection matrices."""
+        if not HAS_PYGLET:
+            return
+
+        # Top-down view
+        self._view_matrix = np.array(PyMat4.look_at(
+            position=PyVec3(0.0, self.camera_height, 0.001),
+            target=PyVec3(0.0, 0.0, 0.0),
+            up=PyVec3(0.0, 0.0, 1.0),
+        )).flatten()
+
+        if self.tile_config:
+            tc = self.tile_config
+            half_w = (tc.tile_width / 2) * self.scale * 1.1
+            half_h = (tc.tile_height / 2) * self.scale * 1.1
+        else:
+            half_w = (self.width / 2) * self.scale * 1.1
+            half_h = (self.height / 2) * self.scale * 1.1
+
+        self._proj_matrix = np.array(PyMat4.orthogonal_projection(
+            left=-half_w, right=half_w,
+            bottom=-half_h, top=half_h,
+            z_near=0.1, z_far=100.0,
+        )).flatten()
+
+    def register_asset(
+        self,
+        asset: Asset,
+        color: Tuple[float, float, float] = (1.0, 1.0, 1.0),
+    ) -> None:
+        """Register an asset for rendering."""
+        self._assets[asset.id] = asset
+        self._asset_colors[asset.id] = color
+        self._instance_ids_by_asset[asset.id] = []
+
+    def create_instances(
+        self,
+        asset_id: int,
+        count: int,
+        tile_id: int = 0,
+        colors: Optional[List[Tuple[float, float, float]]] = None,
+    ) -> List[int]:
+        """
+        Create multiple instances of an asset.
+        Returns list of instance IDs (indices into transform array).
+        """
+        if asset_id not in self._assets:
+            raise ValueError(f"Asset {asset_id} not registered")
+
+        if tile_id not in self._instance_ids_by_tile:
+            self._instance_ids_by_tile[tile_id] = []
+
+        default_color = self._asset_colors[asset_id]
+        instance_ids = []
+
+        for i in range(count):
+            instance_id = self._next_instance_id
+            self._next_instance_id += 1
+
+            color = colors[i] if colors else default_color
+            body_name = f"body_{instance_id}"
+
+            instance = Instance(
+                instance_id=instance_id,
+                asset_id=asset_id,
+                body_name=body_name,
+                color=color,
+                tile_id=tile_id,
+            )
+
+            self._instances.append(instance)
+            self._body_names.append(body_name)
+            self._instance_ids_by_asset[asset_id].append(instance_id)
+            self._instance_ids_by_tile[tile_id].append(instance_id)
+            instance_ids.append(instance_id)
+
+            # Register body with Warp renderer
+            self._renderer.register_body(body_name)
+
+        return instance_ids
+
+    def finalize(self) -> None:
+        """Finalize renderer setup. Call after all instances are created."""
+        # Create all shapes in one batch
+        self._renderer.begin_frame(0.0)
+
+        for instance in self._instances:
+            asset = self._assets[instance.asset_id]
+            self._create_shape(instance, asset)
+
+        self._renderer.end_frame()
+
+        # Setup tiled rendering if configured
+        if self.tile_config:
+            self._setup_tiled_rendering()
+
+    def _create_shape(self, instance: Instance, asset: Asset) -> None:
+        """Create the visual shape for an instance."""
+        shape_name = f"shape_{instance.instance_id}"
+
+        if asset.asset_type == AssetType.SPHERE:
+            sphere = asset  # type: SphereAsset
+            self._renderer.render_sphere(
+                name=shape_name,
+                pos=(0.0, 0.0, 0.0),
+                rot=(0.0, 0.0, 0.0, 1.0),
+                radius=sphere.radius * self.scale,
+                color=instance.color,
+                parent_body=instance.body_name,
+            )
+
+        elif asset.asset_type == AssetType.BOX:
+            box = asset  # type: BoxAsset
+            scaled_extents = tuple(e * self.scale for e in box.extents)
+            self._renderer.render_box(
+                name=shape_name,
+                pos=(0.0, 0.0, 0.0),
+                rot=(0.0, 0.0, 0.0, 1.0),
+                extents=scaled_extents,
+                color=instance.color,
+                parent_body=instance.body_name,
+            )
+
+        elif asset.asset_type == AssetType.PLANE:
+            plane = asset  # type: PlaneAsset
+            # Render as thin box
+            self._renderer.render_box(
+                name=shape_name,
+                pos=(0.0, 0.0, 0.0),
+                rot=(0.0, 0.0, 0.0, 1.0),
+                extents=(plane.width * self.scale / 2, 0.01, plane.height * self.scale / 2),
+                color=instance.color,
+                parent_body=instance.body_name,
+            )
+
+        # TODO: Add SPRITE and MESH support
+
+    def _setup_tiled_rendering(self) -> None:
+        """Setup tiled rendering with per-tile viewports."""
+        tc = self.tile_config
+
+        # Build instance lists per tile
+        tile_instances = []
+        for tile_id in range(tc.num_tiles):
+            instance_ids = self._instance_ids_by_tile.get(tile_id, [])
+            # Get warp renderer instance IDs
+            warp_ids = []
+            for iid in instance_ids:
+                shape_name = f"shape_{iid}"
+                if shape_name in self._renderer._instances:
+                    warp_ids.append(self._renderer._instances[shape_name][0])
+            tile_instances.append(warp_ids)
+
+        # All tiles use same view/projection
+        view_matrices = [self._view_matrix] * tc.num_tiles
+        proj_matrices = [self._proj_matrix] * tc.num_tiles
+
+        self._renderer.setup_tiled_rendering(
+            instances=tile_instances,
+            tile_width=tc.tile_width,
+            tile_height=tc.tile_height,
+            tile_ncols=tc.grid_cols,
+            tile_nrows=tc.grid_rows,
+            view_matrices=view_matrices,
+            projection_matrices=proj_matrices,
+        )
+
+    def update_transforms(self, transforms: wp.array) -> None:
+        """Update all instance transforms from GPU array."""
+        self._renderer.update_body_transforms(transforms)
+
+    def render(self, time: float) -> None:
+        """Render a frame."""
+        self._renderer.begin_frame(time)
+        self._renderer.end_frame()
+
+    def is_running(self) -> bool:
+        """Check if the renderer window is still open."""
+        return self._renderer.is_running()
+
+    @property
+    def instance_count(self) -> int:
+        """Total number of instances."""
+        return len(self._instances)
+
+    def get_instances_for_asset(self, asset_id: int) -> List[int]:
+        """Get all instance IDs for a given asset."""
+        return self._instance_ids_by_asset.get(asset_id, [])
+
+    def get_instances_for_tile(self, tile_id: int) -> List[int]:
+        """Get all instance IDs for a given tile."""
+        return self._instance_ids_by_tile.get(tile_id, [])

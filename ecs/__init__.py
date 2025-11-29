@@ -1,16 +1,32 @@
 """
-Archetype-based ECS system for GPU physics simulation with Warp.
+ECS Framework for GPU-accelerated simulations.
 
-Architecture:
-- Components: Data containers (GPU arrays)
-- Archetypes: Unique combinations of component types
-- Entities: Indices into archetype storage (balls, walls)
-- Systems: Warp kernels that process entities with specific components
-- Worlds: Logical groupings processed simultaneously by systems
+Core framework:
+    from ecs.core import World, System, Archetype, ComponentType
+
+Example applications:
+    from ecs.apps.bouncing_balls import BouncingBallsSimulation
 """
 
-from .components import *
-from .archetype import Archetype, ArchetypeStorage
-from .systems import System, SystemScheduler
-from .world import WorldManager
-from .renderer import TiledRenderer
+# Re-export core framework
+from .core import (
+    ComponentType,
+    ComponentStorage,
+    Archetype,
+    ArchetypeStorage,
+    ArchetypeRegistry,
+    System,
+    SystemGroup,
+    World,
+)
+
+__all__ = [
+    "ComponentType",
+    "ComponentStorage",
+    "Archetype",
+    "ArchetypeStorage",
+    "ArchetypeRegistry",
+    "System",
+    "SystemGroup",
+    "World",
+]
