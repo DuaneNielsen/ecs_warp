@@ -137,7 +137,8 @@ class BouncingBallsSimulation:
 
     def _create_world(self) -> None:
         """Create the ECS world and register archetypes."""
-        self.world = World(device="cuda")
+        cfg = self.config
+        self.world = World(device="cuda", num_worlds=cfg.num_worlds)
 
         # Register archetypes
         self.world.register_archetype(BALL_ARCHETYPE, self.total_balls)
@@ -146,7 +147,7 @@ class BouncingBallsSimulation:
         # Create world-level resource storage
         self.world.add_resource_storage(
             "world_data",
-            self.config.num_worlds,
+            cfg.num_worlds,
             [WORLD_HALF_W, WORLD_HALF_H, WORLD_ANGLE, WORLD_ROT_SPEED, WORLD_COS, WORLD_SIN]
         )
 
@@ -457,54 +458,29 @@ class BouncingBallsSimulation:
             max_radius=max(cfg.ball_radii),
         ))
 
-    def step(self, dt: float) -> None:
-        """Execute one simulation step."""
-        self.world.step(dt)
+        # Register reset handlers using framework patterns
+        self._register_reset_handlers()
 
-    def reset(self, world_mask: wp.array = None) -> None:
+    def _register_reset_handlers(self) -> None:
         """
-        Reset specified worlds (or all if mask is None).
+        Register reset kernels using the ECS framework patterns.
 
-        Args:
-            world_mask: Boolean array of shape (num_worlds,).
-                        True = reset that world. None = reset all.
+        This demonstrates the recommended way to set up domain randomization:
+        1. Register resource reset for world-level data (runs first)
+        2. Register archetype resets with entities_per_world (auto mask expansion)
+        3. Register visual hooks for renderer updates (runs last)
         """
         cfg = self.config
-
-        # Default: reset all worlds
-        if world_mask is None:
-            world_mask = wp.ones(cfg.num_worlds, dtype=wp.bool, device="cuda")
-
-        # Expand world mask to entity masks
-        ball_mask = wp.empty(self.total_balls, dtype=wp.bool, device="cuda")
-        wall_mask = wp.empty(self.total_walls, dtype=wp.bool, device="cuda")
-
-        wp.launch(
-            kernels.expand_world_mask,
-            dim=self.total_balls,
-            inputs=[world_mask, cfg.balls_per_world, ball_mask],
-            device="cuda",
-        )
-        wp.launch(
-            kernels.expand_world_mask,
-            dim=self.total_walls,
-            inputs=[world_mask, 4, wall_mask],  # 4 walls per world
-            device="cuda",
-        )
-
-        # Get storages
         balls = self.world.get_archetype("ball")
         walls = self.world.get_archetype("wall")
         world_data = self.world.get_resource_storage("world_data")
 
-        # Reset world data (box sizes, rotation speed, angle)
-        seed = random.randint(0, 2**31 - 1)
-        wp.launch(
+        # 1. Resource reset: world-level data (box sizes, rotation speeds)
+        self.world.register_resource_reset(
+            "world_data",
             kernels.reset_world_data,
-            dim=cfg.num_worlds,
-            inputs=[
-                world_mask,
-                seed,
+            lambda: [
+                random.randint(0, 2**31 - 1),  # seed
                 float(self.tile_width),
                 float(self.tile_height),
                 cfg.wall_thickness,
@@ -519,15 +495,12 @@ class BouncingBallsSimulation:
                 world_data["world_cos"],
                 world_data["world_sin"],
             ],
-            device="cuda",
         )
 
-        # Reset wall geometry for new box sizes
-        wp.launch(
+        # 2. Archetype reset: walls (4 per world, auto mask expansion)
+        walls.register_reset(
             kernels.reset_wall_geometry,
-            dim=self.total_walls,
-            inputs=[
-                wall_mask,
+            lambda: [
                 cfg.wall_thickness,
                 world_data["world_half_w"],
                 world_data["world_half_h"],
@@ -541,16 +514,14 @@ class BouncingBallsSimulation:
                 walls["extent_h"],
                 self._transforms,
             ],
-            device="cuda",
+            entities_per_world=4,
         )
 
-        # Reset balls (positions and velocities, preserve instance_id)
-        wp.launch(
+        # 3. Archetype reset: balls (balls_per_world per world, auto mask expansion)
+        balls.register_reset(
             kernels.reset_ball_state,
-            dim=self.total_balls,
-            inputs=[
-                ball_mask,
-                seed + 1,  # Different seed for balls
+            lambda: [
+                random.randint(0, 2**31 - 1),  # seed
                 cfg.balls_per_world,
                 len(cfg.ball_radii),
                 self._radii_gpu,
@@ -558,18 +529,37 @@ class BouncingBallsSimulation:
                 cfg.velocity_range[1],
                 world_data["world_half_w"],
                 world_data["world_half_h"],
-                balls["instance_id"],  # Read-only for transform indexing
+                balls["instance_id"],
                 balls["velocity_x"],
                 balls["velocity_y"],
                 balls["radius"],
                 self._transforms,
             ],
-            device="cuda",
+            entities_per_world=cfg.balls_per_world,
         )
 
-        # Update wall visual geometry (rendered mode only)
+        # 4. Visual hook: update wall mesh geometry (rendered mode only)
         if not cfg.headless and self._wall_shape_indices:
-            self._update_wall_geometry(world_mask)
+            self.world.add_visual_hook(self._update_wall_geometry)
+
+    def step(self, dt: float) -> None:
+        """Execute one simulation step."""
+        self.world.step(dt)
+
+    def reset(self, world_mask: wp.array = None) -> None:
+        """
+        Reset specified worlds (or all if mask is None).
+
+        Uses the framework's reset pattern:
+        1. Resource storages are reset first (world-level data)
+        2. Archetypes are reset with automatic mask expansion
+        3. Visual hooks update renderer geometry
+
+        Args:
+            world_mask: Boolean array of shape (num_worlds,).
+                        True = reset that world. None = reset all.
+        """
+        self.world.reset(world_mask)
 
     def _update_wall_geometry(self, world_mask: wp.array) -> None:
         """Update wall mesh vertices for new box sizes (rendered mode only)."""

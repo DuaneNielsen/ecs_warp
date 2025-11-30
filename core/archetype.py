@@ -4,9 +4,25 @@ Generic Archetype System
 An archetype defines a unique combination of component types.
 Entities with the same archetype share the same component signature
 and are stored together for efficient GPU processing.
+
+Reset Pattern:
+    ArchetypeStorage supports GPU-side reset for RL-style episode resets.
+    Register a reset kernel with entities_per_world to enable automatic
+    mask expansion from per-world to per-entity.
+
+    Example:
+        balls = ArchetypeStorage(BALL_ARCHETYPE, capacity=1000)
+        balls.register_reset(
+            reset_balls_kernel,
+            lambda: [seed, radii, velocities, ...],
+            entities_per_world=32  # For mask expansion
+        )
+
+        # Later, reset only finished episodes:
+        balls.reset(world_mask)  # Automatically expands mask
 """
 
-from typing import Dict, List, Tuple, FrozenSet, Iterable
+from typing import Dict, List, Tuple, FrozenSet, Iterable, Callable, Any, Optional
 from dataclasses import dataclass
 import numpy as np
 import warp as wp
@@ -57,10 +73,14 @@ class ArchetypeStorage:
         storage.set_data("position_x", positions)
         pos_x = storage.get("position_x")
 
-        # GPU reset support
-        storage.register_reset(reset_kernel, lambda: [seed, transforms, ...])
-        storage.initialize()  # Reset all entities
-        storage.reset(mask)   # Reset subset
+        # GPU reset support with automatic mask expansion
+        storage.register_reset(
+            reset_kernel,
+            lambda: [seed, transforms, ...],
+            entities_per_world=32  # For mask expansion
+        )
+        storage.initialize()        # Reset all entities
+        storage.reset(world_mask)   # Reset subset (mask auto-expanded)
     """
 
     def __init__(self, archetype: Archetype, capacity: int, device: str = "cuda"):
@@ -75,7 +95,11 @@ class ArchetypeStorage:
 
         # Reset kernel support
         self._reset_kernel = None
-        self._reset_inputs_fn = None
+        self._reset_inputs_fn: Optional[Callable[[], List[Any]]] = None
+        self._entities_per_world: Optional[int] = None
+
+        # Cached mask expansion kernel
+        self._expand_mask_kernel = None
 
     @property
     def count(self) -> int:
@@ -108,42 +132,91 @@ class ArchetypeStorage:
         """Get all component arrays as a dict. Useful for kernel inputs."""
         return {name: self._storage.get(name) for name in self.archetype._signature}
 
-    def register_reset(self, kernel, inputs_fn: callable) -> None:
+    def register_reset(
+        self,
+        kernel,
+        inputs_fn: Callable[[], List[Any]],
+        entities_per_world: Optional[int] = None,
+    ) -> None:
         """
         Register a GPU kernel for resetting/initializing entities.
 
         Args:
-            kernel: Warp kernel with signature (mask, *inputs)
+            kernel: Warp kernel with signature (entity_mask, *inputs)
             inputs_fn: Callable returning list of kernel inputs (excluding mask)
                        Called at reset time to get current values.
+            entities_per_world: If set, enables automatic mask expansion from
+                               per-world mask to per-entity mask.
 
         The kernel's first argument must be mask: wp.array(dtype=wp.bool).
         When mask[i] is True, entity i should be reset.
+
+        Example:
+            # Without mask expansion (kernel receives entity mask directly)
+            storage.register_reset(kernel, lambda: [...])
+
+            # With mask expansion (kernel receives expanded mask)
+            storage.register_reset(kernel, lambda: [...], entities_per_world=32)
         """
         self._reset_kernel = kernel
         self._reset_inputs_fn = inputs_fn
+        self._entities_per_world = entities_per_world
 
     def reset(self, mask: wp.array = None) -> None:
         """
-        Reset entities on GPU where mask[i] == True.
+        Reset entities on GPU.
 
         Args:
-            mask: Boolean array indicating which entities to reset.
-                  If None, resets all entities.
+            mask: Boolean array. Interpretation depends on entities_per_world:
+                  - If entities_per_world is set: per-world mask (auto-expanded)
+                  - Otherwise: per-entity mask (direct)
+                  - If None: resets all entities
         """
         if self._reset_kernel is None:
             raise RuntimeError(f"No reset kernel registered for archetype '{self.archetype.name}'")
 
+        # Determine the entity mask
         if mask is None:
-            mask = wp.ones(self.count, dtype=wp.bool, device=self.device)
+            entity_mask = wp.ones(self.count, dtype=wp.bool, device=self.device)
+        elif self._entities_per_world is not None:
+            # Expand per-world mask to per-entity mask
+            entity_mask = self._expand_mask(mask)
+        else:
+            entity_mask = mask
 
         inputs = self._reset_inputs_fn()
         wp.launch(
             self._reset_kernel,
             dim=self.count,
-            inputs=[mask] + inputs,
+            inputs=[entity_mask] + inputs,
             device=self.device,
         )
+
+    def _expand_mask(self, world_mask: wp.array) -> wp.array:
+        """Expand a per-world mask to a per-entity mask."""
+        entity_mask = wp.empty(self.count, dtype=wp.bool, device=self.device)
+
+        # Create and cache the kernel
+        if self._expand_mask_kernel is None:
+            @wp.kernel
+            def expand_mask(
+                world_mask: wp.array(dtype=wp.bool),
+                entities_per_world: int,
+                entity_mask: wp.array(dtype=wp.bool),
+            ):
+                tid = wp.tid()
+                wid = tid // entities_per_world
+                entity_mask[tid] = world_mask[wid]
+
+            self._expand_mask_kernel = expand_mask
+
+        wp.launch(
+            self._expand_mask_kernel,
+            dim=self.count,
+            inputs=[world_mask, self._entities_per_world, entity_mask],
+            device=self.device,
+        )
+        return entity_mask
 
     def initialize(self) -> None:
         """Initialize all entities (reset with all-true mask)."""
