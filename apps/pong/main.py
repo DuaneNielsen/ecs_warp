@@ -11,6 +11,9 @@ Usage:
 
     # Or directly:
     python apps/pong/main.py [options]
+
+Human play mode:
+    python -m apps.pong.main --human
 """
 
 import argparse
@@ -18,8 +21,10 @@ import time
 
 import numpy as np
 import warp as wp
+from pyglet.window import key
 
 from .environment import PongEnvironment, PongConfig
+from core.human_player import HumanPlayer, KeyBinding
 
 
 def parse_args():
@@ -52,14 +57,67 @@ def parse_args():
     # Control mode
     parser.add_argument("--no-ai", action="store_true",
                         help="Disable AI paddle movement (paddles stay still)")
+    parser.add_argument("--human", action="store_true",
+                        help="Human play mode - single world with keyboard controls")
 
     return parser.parse_args()
+
+
+def run_human(args):
+    """Run in human play mode with keyboard controls."""
+    # Force single world for human play
+    config = PongConfig(
+        num_worlds=1,
+        balls_per_world=args.balls,
+        screen_width=args.width,
+        screen_height=args.height,
+        grid_cols=1,
+        grid_rows=1,
+        ball_speed_min=args.ball_speed_min,
+        ball_speed_max=args.ball_speed_max,
+        paddle_speed=args.paddle_speed,
+    )
+
+    env = PongEnvironment(config, render=True)
+
+    # Key bindings for paddle control (W/S and arrows)
+    bindings = [
+        KeyBinding(key.W, "W", action_index=0, value=config.paddle_speed),
+        KeyBinding(key.S, "S", action_index=0, value=-config.paddle_speed),
+        KeyBinding(key.UP, "^", action_index=0, value=config.paddle_speed),
+        KeyBinding(key.DOWN, "v", action_index=0, value=-config.paddle_speed),
+    ]
+
+    player = HumanPlayer(env, bindings, action_size=1)
+
+    print("=" * 50)
+    print("Pong - Human Play Mode")
+    print("=" * 50)
+    print(f"Balls: {config.balls_per_world}")
+    print()
+    print("Controls:")
+    print("  W / UP    - Move paddle up")
+    print("  S / DOWN  - Move paddle down")
+    print()
+    print("You control the RED paddle on the left.")
+    print("AI controls the GREEN paddle on the right.")
+    print()
+    print("Close window to exit.")
+    print("=" * 50)
+
+    player.run()
+    env.close()
 
 
 def main():
     args = parse_args()
 
     wp.init()
+
+    # Human play mode
+    if args.human:
+        run_human(args)
+        return
 
     config = PongConfig(
         num_worlds=args.num_worlds,
