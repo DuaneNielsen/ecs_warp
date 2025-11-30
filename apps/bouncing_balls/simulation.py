@@ -25,6 +25,7 @@ from .components import (
 from .archetypes import BALL_ARCHETYPE, WALL_ARCHETYPE
 from .systems import RotationSystem, PhysicsSystem, CollisionSystem
 from .assets import create_ball_assets, create_wall_instance_asset
+from . import kernels
 
 
 @dataclass
@@ -43,6 +44,7 @@ class SimulationConfig:
     rotation_speed_range: Tuple[float, float] = (0.3, 1.5)
     spring_k: float = 800.0
     damping: float = 0.2
+    headless: bool = False
 
 
 class BouncingBallsSimulation:
@@ -88,12 +90,18 @@ class BouncingBallsSimulation:
 
     def initialize(self) -> None:
         """Initialize the entire simulation."""
-        self._generate_world_configs()
         self._create_assets()
         self._create_world()
-        self._create_entities()
-        self._create_renderer()
-        self._initialize_transforms()
+
+        if self.config.headless:
+            self._init_headless_gpu()
+        else:
+            self._generate_world_configs()
+            self._init_world_data_cpu()
+            self._create_entities()
+            self._create_renderer()
+            self._initialize_transforms()
+
         self._create_systems()
 
     def _generate_world_configs(self) -> None:
@@ -130,13 +138,15 @@ class BouncingBallsSimulation:
         self.world.register_archetype(WALL_ARCHETYPE, self.total_walls)
 
         # Create world-level resource storage
-        world_data = self.world.add_resource_storage(
+        self.world.add_resource_storage(
             "world_data",
             self.config.num_worlds,
             [WORLD_HALF_W, WORLD_HALF_H, WORLD_ANGLE, WORLD_ROT_SPEED, WORLD_COS, WORLD_SIN]
         )
 
-        # Set world data
+    def _init_world_data_cpu(self) -> None:
+        """Initialize world data from CPU (for rendered mode)."""
+        world_data = self.world.get_resource_storage("world_data")
         world_data.set_data("world_half_w", np.array(self._world_half_w, dtype=np.float32))
         world_data.set_data("world_half_h", np.array(self._world_half_h, dtype=np.float32))
         world_data.set_data("world_angle", np.zeros(self.config.num_worlds, dtype=np.float32))
@@ -255,6 +265,7 @@ class BouncingBallsSimulation:
             height=cfg.screen_height,
             title=f"ECS Bouncing Balls - {cfg.num_worlds} Worlds, {self.total_balls} Balls",
             tile_config=tile_config,
+            headless=cfg.headless,
         )
 
         # Register assets with renderer
@@ -318,6 +329,102 @@ class BouncingBallsSimulation:
         # Copy back to GPU
         self._transforms = wp.array(transforms_np, dtype=wp.transform, device="cuda")
 
+    def _init_headless_gpu(self) -> None:
+        """GPU-accelerated initialization for headless mode."""
+        cfg = self.config
+
+        # Allocate transforms array (balls + walls)
+        total_instances = self.total_balls + self.total_walls
+        self._transforms = wp.zeros(total_instances, dtype=wp.transform, device="cuda")
+
+        # Create radii array on GPU for kernel input
+        self._radii_gpu = wp.array(list(cfg.ball_radii), dtype=float, device="cuda")
+
+        # Get archetype storages
+        balls = self.world.get_archetype("ball")
+        walls = self.world.get_archetype("wall")
+        world_data = self.world.get_resource_storage("world_data")
+
+        # Set entity counts
+        balls.set_count(self.total_balls)
+        walls.set_count(self.total_walls)
+
+        # Random seed (could be configurable)
+        seed = random.randint(0, 2**31 - 1)
+
+        # Step 1: Initialize world data on GPU
+        world_mask = wp.ones(cfg.num_worlds, dtype=wp.bool, device="cuda")
+        wp.launch(
+            kernels.reset_world_data,
+            dim=cfg.num_worlds,
+            inputs=[
+                world_mask,
+                seed,
+                float(self.tile_width),
+                float(self.tile_height),
+                cfg.wall_thickness,
+                cfg.world_scale_range[0],
+                cfg.world_scale_range[1],
+                cfg.rotation_speed_range[0],
+                cfg.rotation_speed_range[1],
+                world_data["world_half_w"],
+                world_data["world_half_h"],
+                world_data["world_angle"],
+                world_data["world_rot_speed"],
+                world_data["world_cos"],
+                world_data["world_sin"],
+            ],
+            device="cuda",
+        )
+
+        # Step 2: Initialize balls on GPU
+        ball_mask = wp.ones(self.total_balls, dtype=wp.bool, device="cuda")
+        wp.launch(
+            kernels.reset_balls,
+            dim=self.total_balls,
+            inputs=[
+                ball_mask,
+                seed + 1,  # Different seed for balls
+                cfg.balls_per_world,
+                len(cfg.ball_radii),
+                self._radii_gpu,
+                cfg.velocity_range[0],
+                cfg.velocity_range[1],
+                world_data["world_half_w"],
+                world_data["world_half_h"],
+                balls["velocity_x"],
+                balls["velocity_y"],
+                balls["radius"],
+                balls["world_id"],
+                balls["instance_id"],
+                self._transforms,
+            ],
+            device="cuda",
+        )
+
+        # Step 3: Initialize walls on GPU
+        wall_mask = wp.ones(self.total_walls, dtype=wp.bool, device="cuda")
+        wp.launch(
+            kernels.reset_walls,
+            dim=self.total_walls,
+            inputs=[
+                wall_mask,
+                cfg.wall_thickness,
+                world_data["world_half_w"],
+                world_data["world_half_h"],
+                walls["local_offset_x"],
+                walls["local_offset_y"],
+                walls["extent_w"],
+                walls["extent_h"],
+                walls["world_id"],
+                walls["instance_id"],
+                self.total_balls,  # Offset for wall instance IDs
+            ],
+            device="cuda",
+        )
+
+        wp.synchronize()
+
     def _create_systems(self) -> None:
         """Create ECS systems with shared transforms."""
         cfg = self.config
@@ -343,12 +450,21 @@ class BouncingBallsSimulation:
 
     def render(self, time: float) -> None:
         """Render the current state."""
-        # Systems have already updated transforms - just render
-        self.renderer.update_transforms(self._transforms)
-        self.renderer.render(time)
+        self.renderer.render(time, self._transforms)
+
+    def update(self, dt: float, time: float) -> None:
+        """Combined step + render for accurate frame timing."""
+        if self.config.headless:
+            self.world.step(dt)
+        else:
+            self.renderer.begin_frame(time)
+            self.world.step(dt)
+            self.renderer.render_frame(self._transforms)
 
     def is_running(self) -> bool:
         """Check if simulation should continue."""
+        if self.config.headless:
+            return True  # Run until frame limit
         return self.renderer.is_running()
 
     def cleanup(self) -> None:

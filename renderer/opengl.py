@@ -80,11 +80,13 @@ class OpenGLRenderer:
         background_color: Tuple[float, float, float] = (0.1, 0.1, 0.15),
         tile_config: Optional[TileConfig] = None,
         camera_height: float = 500.0,
+        headless: bool = False,
     ):
         self.width = width
         self.height = height
         self.camera_height = camera_height
         self.tile_config = tile_config
+        self.headless = headless
 
         # Asset registry
         self._assets: Dict[int, Asset] = {}
@@ -110,13 +112,14 @@ class OpenGLRenderer:
             draw_sky=False,
             show_info=True,
             background_color=background_color,
+            headless=headless,
         )
 
         # Tile border rendering
         self._border_batch = None
         self._border_lines = []
 
-        if tile_config and tile_config.draw_borders and HAS_PYGLET:
+        if tile_config and tile_config.draw_borders and HAS_PYGLET and not headless:
             self._setup_tile_borders()
 
         # View/projection setup
@@ -329,9 +332,20 @@ class OpenGLRenderer:
         """Update all instance transforms from GPU array."""
         self._renderer.update_body_transforms(transforms)
 
-    def render(self, time: float) -> None:
-        """Render a frame."""
+    def begin_frame(self, time: float) -> None:
+        """Begin a frame (for manual frame timing control)."""
         self._renderer.begin_frame(time)
+
+    def render_frame(self, transforms: wp.array) -> None:
+        """Update transforms and end frame (call after begin_frame)."""
+        self._renderer.update_body_transforms(transforms)
+        self._renderer.end_frame()
+
+    def render(self, time: float, transforms: wp.array = None) -> None:
+        """Render a frame. Optionally update transforms inside frame timing."""
+        self._renderer.begin_frame(time)
+        if transforms is not None:
+            self._renderer.update_body_transforms(transforms)
         self._renderer.end_frame()
 
     def is_running(self) -> bool:

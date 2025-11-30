@@ -50,11 +50,17 @@ class ArchetypeStorage:
     Storage for a single archetype's entities.
 
     Wraps ComponentStorage and provides archetype-aware access.
+    Supports GPU-side reset/initialization via registered kernels.
 
     Example:
         storage = ArchetypeStorage(BALL_ARCHETYPE, capacity=1000)
         storage.set_data("position_x", positions)
         pos_x = storage.get("position_x")
+
+        # GPU reset support
+        storage.register_reset(reset_kernel, lambda: [seed, transforms, ...])
+        storage.initialize()  # Reset all entities
+        storage.reset(mask)   # Reset subset
     """
 
     def __init__(self, archetype: Archetype, capacity: int, device: str = "cuda"):
@@ -66,6 +72,10 @@ class ArchetypeStorage:
         self._storage = ComponentStorage(capacity, device)
         for component in archetype.components:
             self._storage.add(component)
+
+        # Reset kernel support
+        self._reset_kernel = None
+        self._reset_inputs_fn = None
 
     @property
     def count(self) -> int:
@@ -93,6 +103,51 @@ class ArchetypeStorage:
 
     def __getitem__(self, name: str) -> wp.array:
         return self.get(name)
+
+    def get_arrays(self) -> Dict[str, wp.array]:
+        """Get all component arrays as a dict. Useful for kernel inputs."""
+        return {name: self._storage.get(name) for name in self.archetype._signature}
+
+    def register_reset(self, kernel, inputs_fn: callable) -> None:
+        """
+        Register a GPU kernel for resetting/initializing entities.
+
+        Args:
+            kernel: Warp kernel with signature (mask, *inputs)
+            inputs_fn: Callable returning list of kernel inputs (excluding mask)
+                       Called at reset time to get current values.
+
+        The kernel's first argument must be mask: wp.array(dtype=wp.bool).
+        When mask[i] is True, entity i should be reset.
+        """
+        self._reset_kernel = kernel
+        self._reset_inputs_fn = inputs_fn
+
+    def reset(self, mask: wp.array = None) -> None:
+        """
+        Reset entities on GPU where mask[i] == True.
+
+        Args:
+            mask: Boolean array indicating which entities to reset.
+                  If None, resets all entities.
+        """
+        if self._reset_kernel is None:
+            raise RuntimeError(f"No reset kernel registered for archetype '{self.archetype.name}'")
+
+        if mask is None:
+            mask = wp.ones(self.count, dtype=wp.bool, device=self.device)
+
+        inputs = self._reset_inputs_fn()
+        wp.launch(
+            self._reset_kernel,
+            dim=self.count,
+            inputs=[mask] + inputs,
+            device=self.device,
+        )
+
+    def initialize(self) -> None:
+        """Initialize all entities (reset with all-true mask)."""
+        self.reset(mask=None)
 
 
 class ArchetypeRegistry:

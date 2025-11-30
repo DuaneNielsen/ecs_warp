@@ -220,3 +220,191 @@ def ball_collision(
 
     vel_x[tid] = vx1 + dvx
     vel_y[tid] = vy1 + dvy
+
+
+# =============================================================================
+# Reset/Initialization Kernels
+# =============================================================================
+
+
+@wp.kernel
+def reset_balls(
+    mask: wp.array(dtype=wp.bool),
+    seed: int,
+    balls_per_world: int,
+    num_radii: int,
+    radii: wp.array(dtype=float),
+    vel_min: float,
+    vel_max: float,
+    world_half_w: wp.array(dtype=float),
+    world_half_h: wp.array(dtype=float),
+    # Output arrays
+    vel_x: wp.array(dtype=float),
+    vel_y: wp.array(dtype=float),
+    radius: wp.array(dtype=float),
+    world_id: wp.array(dtype=int),
+    instance_id: wp.array(dtype=int),
+    transforms: wp.array(dtype=wp.transform),
+):
+    """Reset ball entities on GPU. Only resets where mask[tid] == True."""
+    tid = wp.tid()
+    if not mask[tid]:
+        return
+
+    # Compute world ID from thread index
+    wid = tid // balls_per_world
+
+    # Initialize RNG for this thread
+    rng = wp.rand_init(seed, tid)
+
+    # Random radius from choices
+    r_idx = wp.randi(rng) % num_radii
+    r = radii[r_idx]
+
+    # World bounds
+    hw = world_half_w[wid]
+    hh = world_half_h[wid]
+
+    # Random position within bounds (accounting for radius)
+    margin_w = hw - r
+    margin_h = hh - r
+    px = wp.randf(rng) * 2.0 * margin_w - margin_w
+    py = wp.randf(rng) * 2.0 * margin_h - margin_h
+
+    # Random velocity
+    vel_range = vel_max - vel_min
+    vx = wp.randf(rng) * vel_range + vel_min
+    vy = wp.randf(rng) * vel_range + vel_min
+
+    # Write outputs
+    vel_x[tid] = vx
+    vel_y[tid] = vy
+    radius[tid] = r
+    world_id[tid] = wid
+    instance_id[tid] = tid  # For headless, instance_id = tid
+
+    # Write transform
+    transforms[tid] = wp.transform(
+        wp.vec3(px, 0.0, py),
+        wp.quat(0.0, 0.0, 0.0, 1.0)
+    )
+
+
+@wp.kernel
+def reset_walls(
+    mask: wp.array(dtype=wp.bool),
+    wall_thickness: float,
+    world_half_w: wp.array(dtype=float),
+    world_half_h: wp.array(dtype=float),
+    # Output arrays
+    local_offset_x: wp.array(dtype=float),
+    local_offset_y: wp.array(dtype=float),
+    extent_w: wp.array(dtype=float),
+    extent_h: wp.array(dtype=float),
+    world_id: wp.array(dtype=int),
+    instance_id: wp.array(dtype=int),
+    num_balls: int,  # Offset for instance IDs
+):
+    """Reset wall entities on GPU. 4 walls per world."""
+    tid = wp.tid()
+    if not mask[tid]:
+        return
+
+    wid = tid // 4
+    wall_idx = tid % 4  # 0=bottom, 1=top, 2=left, 3=right
+
+    hw = world_half_w[wid]
+    hh = world_half_h[wid]
+
+    # Compute box dimensions
+    box_w = (hw + wall_thickness) * 2.0
+    box_h = (hh + wall_thickness) * 2.0
+    outer_half_w = box_w / 2.0
+    outer_half_h = box_h / 2.0
+
+    # Local offset and extent based on wall position
+    lx = float(0.0)
+    ly = float(0.0)
+    ew = float(0.0)
+    eh = float(0.0)
+
+    if wall_idx == 0:  # Bottom
+        lx = 0.0
+        ly = -outer_half_h + wall_thickness / 2.0
+        ew = box_w
+        eh = wall_thickness
+    elif wall_idx == 1:  # Top
+        lx = 0.0
+        ly = outer_half_h - wall_thickness / 2.0
+        ew = box_w
+        eh = wall_thickness
+    elif wall_idx == 2:  # Left
+        lx = -outer_half_w + wall_thickness / 2.0
+        ly = 0.0
+        ew = wall_thickness
+        eh = box_h
+    else:  # Right
+        lx = outer_half_w - wall_thickness / 2.0
+        ly = 0.0
+        ew = wall_thickness
+        eh = box_h
+
+    # Write outputs
+    local_offset_x[tid] = lx
+    local_offset_y[tid] = ly
+    extent_w[tid] = ew
+    extent_h[tid] = eh
+    world_id[tid] = wid
+    instance_id[tid] = num_balls + tid  # Walls come after balls
+
+
+@wp.kernel
+def reset_world_data(
+    mask: wp.array(dtype=wp.bool),
+    seed: int,
+    tile_width: float,
+    tile_height: float,
+    wall_thickness: float,
+    scale_min: float,
+    scale_max: float,
+    rot_speed_min: float,
+    rot_speed_max: float,
+    # Output arrays
+    world_half_w: wp.array(dtype=float),
+    world_half_h: wp.array(dtype=float),
+    world_angle: wp.array(dtype=float),
+    world_rot_speed: wp.array(dtype=float),
+    world_cos: wp.array(dtype=float),
+    world_sin: wp.array(dtype=float),
+):
+    """Reset per-world data on GPU."""
+    wid = wp.tid()
+    if not mask[wid]:
+        return
+
+    rng = wp.rand_init(seed, wid)
+
+    # Random scale
+    scale_range = scale_max - scale_min
+    scale_x = wp.randf(rng) * scale_range + scale_min
+    scale_y = wp.randf(rng) * scale_range + scale_min
+
+    box_w = tile_width * scale_x
+    box_h = tile_height * scale_y
+
+    inner_half_w = (box_w - 2.0 * wall_thickness) / 2.0
+    inner_half_h = (box_h - 2.0 * wall_thickness) / 2.0
+
+    # Random rotation speed (positive or negative)
+    rot_range = rot_speed_max - rot_speed_min
+    rot_speed = wp.randf(rng) * rot_range + rot_speed_min
+    if wp.randf(rng) < 0.5:
+        rot_speed = -rot_speed
+
+    # Write outputs
+    world_half_w[wid] = inner_half_w
+    world_half_h[wid] = inner_half_h
+    world_angle[wid] = 0.0
+    world_rot_speed[wid] = rot_speed
+    world_cos[wid] = 1.0
+    world_sin[wid] = 0.0
