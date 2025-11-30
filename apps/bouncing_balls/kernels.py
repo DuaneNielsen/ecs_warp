@@ -256,6 +256,91 @@ def reset_world_angles(
 
 
 @wp.kernel
+def reset_wall_geometry(
+    mask: wp.array(dtype=wp.bool),
+    wall_thickness: float,
+    world_half_w: wp.array(dtype=float),
+    world_half_h: wp.array(dtype=float),
+    world_angle: wp.array(dtype=float),
+    world_cos: wp.array(dtype=float),
+    world_sin: wp.array(dtype=float),
+    instance_id: wp.array(dtype=int),  # Read-only
+    # Output arrays
+    local_offset_x: wp.array(dtype=float),
+    local_offset_y: wp.array(dtype=float),
+    extent_w: wp.array(dtype=float),
+    extent_h: wp.array(dtype=float),
+    transforms: wp.array(dtype=wp.transform),
+):
+    """Reset wall geometry for new box sizes, preserving instance_id mapping."""
+    tid = wp.tid()
+    if not mask[tid]:
+        return
+
+    wid = tid // 4
+    wall_idx = tid % 4
+    iid = instance_id[tid]
+
+    hw = world_half_w[wid]
+    hh = world_half_h[wid]
+
+    # Compute box dimensions
+    box_w = (hw + wall_thickness) * 2.0
+    box_h = (hh + wall_thickness) * 2.0
+    outer_half_w = box_w / 2.0
+    outer_half_h = box_h / 2.0
+
+    # Local offset and extent based on wall position
+    lx = float(0.0)
+    ly = float(0.0)
+    ew = float(0.0)
+    eh = float(0.0)
+
+    if wall_idx == 0:  # Bottom
+        lx = 0.0
+        ly = -outer_half_h + wall_thickness / 2.0
+        ew = box_w
+        eh = wall_thickness
+    elif wall_idx == 1:  # Top
+        lx = 0.0
+        ly = outer_half_h - wall_thickness / 2.0
+        ew = box_w
+        eh = wall_thickness
+    elif wall_idx == 2:  # Left
+        lx = -outer_half_w + wall_thickness / 2.0
+        ly = 0.0
+        ew = wall_thickness
+        eh = box_h
+    else:  # Right
+        lx = outer_half_w - wall_thickness / 2.0
+        ly = 0.0
+        ew = wall_thickness
+        eh = box_h
+
+    # Write geometry
+    local_offset_x[tid] = lx
+    local_offset_y[tid] = ly
+    extent_w[tid] = ew
+    extent_h[tid] = eh
+
+    # Compute transform (rotated by world angle)
+    cos_a = world_cos[wid]
+    sin_a = world_sin[wid]
+    angle = world_angle[wid]
+
+    world_x = lx * cos_a - ly * sin_a
+    world_y = lx * sin_a + ly * cos_a
+
+    qw = wp.cos(-angle / 2.0)
+    qy = wp.sin(-angle / 2.0)
+
+    transforms[iid] = wp.transform(
+        wp.vec3(world_x, 0.0, world_y),
+        wp.quat(0.0, qy, 0.0, qw)
+    )
+
+
+@wp.kernel
 def reset_ball_state(
     mask: wp.array(dtype=wp.bool),
     seed: int,

@@ -11,6 +11,7 @@ from typing import List, Tuple, Optional, Dict
 import random
 import numpy as np
 import warp as wp
+import warp.render
 
 from core import World, AssetLibrary
 from renderer import OpenGLRenderer, TileConfig
@@ -84,6 +85,9 @@ class BouncingBallsSimulation:
 
         # Shared transform buffer (used by physics and renderer)
         self._transforms: Optional[wp.array] = None
+
+        # Wall shape indices for geometry updates (rendered mode only)
+        self._wall_shape_indices: List[int] = []
 
         # Initial ball positions for setting up transforms
         self._ball_initial_positions: List[Tuple[float, float]] = []
@@ -278,6 +282,7 @@ class BouncingBallsSimulation:
         wall_color = (0.4, 0.4, 0.5)
         walls = self.world.get_archetype("wall")
         np_wall_instance_id = np.zeros(self.total_walls, dtype=np.int32)
+        self._wall_instance_ids = []  # Track for shape index lookup after finalize
 
         for i, (wid, extents) in enumerate(self._wall_data):
             wall_asset_id = create_wall_instance_asset(self.assets, f"wall_{i}", extents)
@@ -286,6 +291,7 @@ class BouncingBallsSimulation:
                 wall_asset_id, count=1, tile_id=wid, colors=[wall_color]
             )
             np_wall_instance_id[i] = instance_ids[0]
+            self._wall_instance_ids.append(instance_ids[0])
 
         walls.set_data("instance_id", np_wall_instance_id)
 
@@ -304,6 +310,14 @@ class BouncingBallsSimulation:
 
         # Finalize renderer setup
         self.renderer.finalize()
+
+        # Now that shapes are created, get shape indices for wall geometry updates
+        # Instance tuple: (instance_idx, body_idx, shape_idx, transform, scale, color1, color2, visible)
+        self._wall_shape_indices = []
+        for iid in self._wall_instance_ids:
+            shape_name = f"shape_{iid}"
+            shape_idx = self.renderer._renderer._instances[shape_name][2]  # tuple[2] is shape index
+            self._wall_shape_indices.append(shape_idx)
 
         # Allocate shared transform buffer
         self._transforms = wp.zeros(
@@ -480,29 +494,63 @@ class BouncingBallsSimulation:
 
         # Get storages
         balls = self.world.get_archetype("ball")
+        walls = self.world.get_archetype("wall")
         world_data = self.world.get_resource_storage("world_data")
 
-        # Reset world angles (keep box sizes)
+        # Reset world data (box sizes, rotation speed, angle)
+        seed = random.randint(0, 2**31 - 1)
         wp.launch(
-            kernels.reset_world_angles,
+            kernels.reset_world_data,
             dim=cfg.num_worlds,
             inputs=[
                 world_mask,
+                seed,
+                float(self.tile_width),
+                float(self.tile_height),
+                cfg.wall_thickness,
+                cfg.world_scale_range[0],
+                cfg.world_scale_range[1],
+                cfg.rotation_speed_range[0],
+                cfg.rotation_speed_range[1],
+                world_data["world_half_w"],
+                world_data["world_half_h"],
                 world_data["world_angle"],
+                world_data["world_rot_speed"],
                 world_data["world_cos"],
                 world_data["world_sin"],
             ],
             device="cuda",
         )
 
+        # Reset wall geometry for new box sizes
+        wp.launch(
+            kernels.reset_wall_geometry,
+            dim=self.total_walls,
+            inputs=[
+                wall_mask,
+                cfg.wall_thickness,
+                world_data["world_half_w"],
+                world_data["world_half_h"],
+                world_data["world_angle"],
+                world_data["world_cos"],
+                world_data["world_sin"],
+                walls["instance_id"],
+                walls["local_offset_x"],
+                walls["local_offset_y"],
+                walls["extent_w"],
+                walls["extent_h"],
+                self._transforms,
+            ],
+            device="cuda",
+        )
+
         # Reset balls (positions and velocities, preserve instance_id)
-        seed = random.randint(0, 2**31 - 1)
         wp.launch(
             kernels.reset_ball_state,
             dim=self.total_balls,
             inputs=[
                 ball_mask,
-                seed,
+                seed + 1,  # Different seed for balls
                 cfg.balls_per_world,
                 len(cfg.ball_radii),
                 self._radii_gpu,
@@ -519,23 +567,39 @@ class BouncingBallsSimulation:
             device="cuda",
         )
 
-        # Update wall transforms to match reset angles
+        # Update wall visual geometry (rendered mode only)
+        if not cfg.headless and self._wall_shape_indices:
+            self._update_wall_geometry(world_mask)
+
+    def _update_wall_geometry(self, world_mask: wp.array) -> None:
+        """Update wall mesh vertices for new box sizes (rendered mode only)."""
+        cfg = self.config
         walls = self.world.get_archetype("wall")
-        wp.launch(
-            kernels.update_wall_transforms,
-            dim=self.total_walls,
-            inputs=[
-                walls["instance_id"],
-                walls["local_offset_x"],
-                walls["local_offset_y"],
-                walls["world_id"],
-                world_data["world_angle"],
-                world_data["world_cos"],
-                world_data["world_sin"],
-                self._transforms,
-            ],
-            device="cuda",
-        )
+
+        # Get updated data from GPU
+        mask_np = world_mask.numpy()
+        extent_w = walls["extent_w"].numpy()
+        extent_h = walls["extent_h"].numpy()
+        world_ids = walls["world_id"].numpy()
+
+        # Update each wall's shape vertices
+        warp_renderer = self.renderer._renderer
+        for wall_idx in range(self.total_walls):
+            wid = world_ids[wall_idx]
+            if not mask_np[wid]:
+                continue
+
+            # Wall extents: extent_w is width, extent_h is depth (in 2D)
+            # In 3D: X = extent_w/2, Y = fixed height (10), Z = extent_h/2
+            half_w = extent_w[wall_idx] / 2.0
+            half_h = 10.0  # Fixed visual height
+            half_d = extent_h[wall_idx] / 2.0
+
+            # Use Warp's own box mesh function to get correct vertex order
+            new_verts, _ = warp.render.OpenGLRenderer._create_box_mesh((half_w, half_h, half_d))
+            new_positions = new_verts[:, :3]  # Just positions
+            shape_idx = self._wall_shape_indices[wall_idx]
+            warp_renderer.update_shape_vertices(shape_idx, new_positions)
 
     def render(self, time: float) -> None:
         """Render the current state."""
