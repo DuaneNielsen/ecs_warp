@@ -29,6 +29,7 @@ from .systems import (
     PaddlePhysicsSystem,
     BallPaddleCollisionSystem,
     GoalSystem,
+    AIPaddleSystem,
 )
 from . import kernels
 
@@ -76,8 +77,8 @@ class PongEnvironment(Environment):
         - paddle_left_y, paddle_right_y: Paddle positions (normalized)
 
     Action space (per world):
-        - 2 continuous values in [-1, 1] for paddle velocities
-        - Or discrete: 0=stay, 1=up, 2=down for each paddle
+        - 1 continuous value in [-1, 1] for player 1 (left) paddle velocity
+        - Player 2 (right) paddle is AI-controlled
 
     Reward:
         - +1 for scoring a goal
@@ -122,9 +123,9 @@ class PongEnvironment(Environment):
         self._reward_right = wp.zeros(self.config.num_worlds, dtype=float, device="cuda")
         self._done = wp.zeros(self.config.num_worlds, dtype=wp.bool, device="cuda")
 
-        # Action buffer
+        # Action buffer (single player: only player 1/left paddle)
         self._actions = wp.zeros(
-            self.config.num_worlds * self.config.paddles_per_world,
+            self.config.num_worlds,
             dtype=float,
             device="cuda",
         )
@@ -172,6 +173,13 @@ class PongEnvironment(Environment):
             self._transforms, cfg.paddles_per_world
         ))
         self.world.add_system(GoalSystem(self._transforms))
+
+        # AI system for player 2 (right paddle) - runs after other systems
+        self.world.add_system(AIPaddleSystem(
+            self._transforms,
+            cfg.balls_per_world,
+            cfg.paddle_speed,
+        ))
 
         # Register reset kernels
         self._register_resets()
@@ -267,8 +275,9 @@ class PongEnvironment(Environment):
         Step simulation with given actions.
 
         Args:
-            actions: Paddle velocities, shape (num_worlds * 2,).
+            actions: Player 1 paddle velocities, shape (num_worlds,).
                      Values in [-1, 1] are scaled by paddle_speed.
+                     Player 2 (right paddle) is AI-controlled.
 
         Returns:
             observation: Current state (zero-copy)
@@ -279,17 +288,16 @@ class PongEnvironment(Environment):
         paddles = self.world.get_archetype("paddle")
         world_data = self.world.get_resource_storage("world_data")
 
-        # Scale and apply actions to paddle velocities
-        # Actions are in [-1, 1], scale to [-paddle_speed, paddle_speed]
+        # Apply actions to player 1 (left paddle) only
+        # Player 2 (right paddle) is controlled by AIPaddleSystem
         wp.launch(
-            kernels.apply_paddle_actions,
+            kernels.apply_player1_actions,
             dim=paddles.count,
             inputs=[
                 actions,
                 paddles["paddle_vel"],
                 paddles["world_id"],
                 paddles["paddle_side"],
-                cfg.paddles_per_world,
             ],
             device="cuda",
         )

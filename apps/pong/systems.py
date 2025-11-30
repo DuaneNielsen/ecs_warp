@@ -143,3 +143,45 @@ class GoalSystem(System):
             ],
             device=world.device,
         )
+
+
+class AIPaddleSystem(System):
+    """AI paddle that tracks the nearest ball (for right/player 2 paddles)."""
+
+    name = "ai_paddle"
+    components = {"paddle_y", "paddle_vel", "paddle_side", "world_id"}
+
+    def __init__(
+        self,
+        transforms: wp.array,
+        balls_per_world: int,
+        paddle_speed: float,
+    ):
+        super().__init__()
+        self.transforms = transforms
+        self.balls_per_world = balls_per_world
+        self.paddle_speed = paddle_speed
+
+    def run(self, world: World, dt: float) -> None:
+        paddles = world.get_archetype("paddle")
+        balls = world.get_archetype("ball")
+        world_data = world.get_resource_storage("world_data")
+
+        wp.launch(
+            kernels.ai_track_nearest_ball,
+            dim=paddles.count,
+            inputs=[
+                paddles["paddle_y"],
+                paddles["paddle_vel"],
+                paddles["paddle_side"],
+                paddles["world_id"],
+                balls["ball_active"],
+                balls["world_id"],
+                balls["instance_id"],
+                self.transforms,
+                world_data["paddle_x"],
+                self.balls_per_world,
+                self.paddle_speed,
+            ],
+            device=world.device,
+        )

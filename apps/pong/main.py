@@ -76,15 +76,16 @@ def main():
     env = PongEnvironment(config, render=True)
     obs = env.reset()
 
-    num_paddles = config.num_worlds * config.paddles_per_world
+    num_worlds = config.num_worlds
 
     print("=" * 50)
-    print("Pong - Multi-ball Game")
+    print("Pong - 1 Player vs AI")
     print("=" * 50)
     print(f"Worlds: {config.num_worlds}")
     print(f"Balls per world: {config.balls_per_world}")
     print(f"Grid: {config.grid_cols}x{config.grid_rows}")
     print()
+    print("Player 1 (RED/left paddle) vs AI (GREEN/right paddle)")
     print("Balls disappear when they exit past paddles.")
     print("Game resets when all balls are gone.")
     print()
@@ -96,11 +97,11 @@ def main():
 
     while env.is_running():
         if args.no_ai:
-            # No paddle movement
-            actions = np.zeros(num_paddles, dtype=np.float32)
+            # No player 1 paddle movement
+            actions = np.zeros(num_worlds, dtype=np.float32)
         else:
-            # Simple AI: oscillating paddle movement
-            actions = np.sin(frame * 0.03 + np.arange(num_paddles) * 0.5) * config.paddle_speed * 0.8
+            # Simple AI for player 1: oscillating paddle movement
+            actions = np.sin(frame * 0.03 + np.arange(num_worlds) * 0.5) * config.paddle_speed * 0.8
             actions = actions.astype(np.float32)
 
         actions_gpu = wp.array(actions, device="cuda")

@@ -294,7 +294,7 @@ def apply_paddle_actions(
     paddle_side: wp.array(dtype=int),
     paddles_per_world: int,
 ):
-    """Apply action velocities to paddles."""
+    """Apply action velocities to paddles (both players)."""
     tid = wp.tid()
     wid = paddle_world_id[tid]
     side = paddle_side[tid]
@@ -302,6 +302,25 @@ def apply_paddle_actions(
     # Action index: world * 2 + side
     action_idx = wid * paddles_per_world + side
     paddle_vel[tid] = actions[action_idx]
+
+
+@wp.kernel
+def apply_player1_actions(
+    actions: wp.array(dtype=float),  # Shape: (num_worlds,) - velocity for left paddle only
+    paddle_vel: wp.array(dtype=float),
+    paddle_world_id: wp.array(dtype=int),
+    paddle_side: wp.array(dtype=int),
+):
+    """Apply action velocities to left paddles only (player 1, side == 0)."""
+    tid = wp.tid()
+
+    # Only apply to left paddles (side == 0)
+    side = paddle_side[tid]
+    if side != 0:
+        return
+
+    wid = paddle_world_id[tid]
+    paddle_vel[tid] = actions[wid]
 
 
 # =============================================================================
@@ -521,3 +540,88 @@ def check_done(
     """Check if game is over (all balls are gone)."""
     wid = wp.tid()
     done[wid] = active_balls[wid] <= 0
+
+
+# =============================================================================
+# AI Kernels
+# =============================================================================
+
+
+@wp.kernel
+def ai_track_nearest_ball(
+    # Paddle state (for right paddles only, side == 1)
+    paddle_y: wp.array(dtype=float),
+    paddle_vel: wp.array(dtype=float),
+    paddle_side: wp.array(dtype=int),
+    paddle_world_id: wp.array(dtype=int),
+    # Ball state
+    ball_active: wp.array(dtype=int),
+    ball_world_id: wp.array(dtype=int),
+    ball_instance_id: wp.array(dtype=int),
+    # Transforms (for ball positions)
+    transforms: wp.array(dtype=wp.transform),
+    # World data
+    paddle_x: wp.array(dtype=float),
+    # Config
+    balls_per_world: int,
+    paddle_speed: float,
+):
+    """
+    AI paddle tracking: move right paddle (side=1) toward nearest ball.
+
+    For each right paddle, find the nearest active ball in its world
+    and set velocity to move toward the ball's Y position.
+    """
+    tid = wp.tid()
+
+    # Only process right paddles (side == 1)
+    side = paddle_side[tid]
+    if side != 1:
+        return
+
+    wid = paddle_world_id[tid]
+    py = paddle_y[tid]
+    px_dist = paddle_x[wid]
+
+    # Find nearest active ball in this world
+    # Use float/int() to declare mutable variables for dynamic loop
+    nearest_dist = float(1e10)
+    nearest_ball_y = float(0.0)
+    found_ball = int(0)
+
+    # Ball indices for this world: [wid * balls_per_world, (wid + 1) * balls_per_world)
+    start_idx = wid * balls_per_world
+    end_idx = start_idx + balls_per_world
+
+    for ball_idx in range(start_idx, end_idx):
+        if ball_active[ball_idx] == 0:
+            continue
+
+        iid = ball_instance_id[ball_idx]
+        t = transforms[iid]
+        pos = wp.transform_get_translation(t)
+        bx = pos[0]
+        by = pos[2]  # Z in 3D = Y in 2D
+
+        # Distance from right paddle X position to ball
+        dist = wp.abs(px_dist - bx)
+
+        if dist < nearest_dist:
+            nearest_dist = dist
+            nearest_ball_y = by
+            found_ball = 1
+
+    # Set velocity to track the nearest ball
+    if found_ball == 1:
+        diff = nearest_ball_y - py
+
+        # Move toward ball at paddle speed, proportional to distance
+        if diff > 0.0:
+            paddle_vel[tid] = wp.min(diff * 5.0, paddle_speed)
+        elif diff < 0.0:
+            paddle_vel[tid] = wp.max(diff * 5.0, -paddle_speed)
+        else:
+            paddle_vel[tid] = 0.0
+    else:
+        # No active balls, stay still
+        paddle_vel[tid] = 0.0
