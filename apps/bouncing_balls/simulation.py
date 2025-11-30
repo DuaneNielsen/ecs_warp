@@ -128,6 +128,8 @@ class BouncingBallsSimulation:
         """Create reusable assets for balls and walls."""
         self.assets = AssetLibrary()
         self._ball_assets = create_ball_assets(self.assets, self.config.ball_radii)
+        # Radii array on GPU (for reset kernel)
+        self._radii_gpu = wp.array(list(self.config.ball_radii), dtype=float, device="cuda")
 
     def _create_world(self) -> None:
         """Create the ECS world and register archetypes."""
@@ -337,9 +339,6 @@ class BouncingBallsSimulation:
         total_instances = self.total_balls + self.total_walls
         self._transforms = wp.zeros(total_instances, dtype=wp.transform, device="cuda")
 
-        # Create radii array on GPU for kernel input
-        self._radii_gpu = wp.array(list(cfg.ball_radii), dtype=float, device="cuda")
-
         # Get archetype storages
         balls = self.world.get_archetype("ball")
         walls = self.world.get_archetype("wall")
@@ -447,6 +446,96 @@ class BouncingBallsSimulation:
     def step(self, dt: float) -> None:
         """Execute one simulation step."""
         self.world.step(dt)
+
+    def reset(self, world_mask: wp.array = None) -> None:
+        """
+        Reset specified worlds (or all if mask is None).
+
+        Args:
+            world_mask: Boolean array of shape (num_worlds,).
+                        True = reset that world. None = reset all.
+        """
+        cfg = self.config
+
+        # Default: reset all worlds
+        if world_mask is None:
+            world_mask = wp.ones(cfg.num_worlds, dtype=wp.bool, device="cuda")
+
+        # Expand world mask to entity masks
+        ball_mask = wp.empty(self.total_balls, dtype=wp.bool, device="cuda")
+        wall_mask = wp.empty(self.total_walls, dtype=wp.bool, device="cuda")
+
+        wp.launch(
+            kernels.expand_world_mask,
+            dim=self.total_balls,
+            inputs=[world_mask, cfg.balls_per_world, ball_mask],
+            device="cuda",
+        )
+        wp.launch(
+            kernels.expand_world_mask,
+            dim=self.total_walls,
+            inputs=[world_mask, 4, wall_mask],  # 4 walls per world
+            device="cuda",
+        )
+
+        # Get storages
+        balls = self.world.get_archetype("ball")
+        world_data = self.world.get_resource_storage("world_data")
+
+        # Reset world angles (keep box sizes)
+        wp.launch(
+            kernels.reset_world_angles,
+            dim=cfg.num_worlds,
+            inputs=[
+                world_mask,
+                world_data["world_angle"],
+                world_data["world_cos"],
+                world_data["world_sin"],
+            ],
+            device="cuda",
+        )
+
+        # Reset balls (positions and velocities, preserve instance_id)
+        seed = random.randint(0, 2**31 - 1)
+        wp.launch(
+            kernels.reset_ball_state,
+            dim=self.total_balls,
+            inputs=[
+                ball_mask,
+                seed,
+                cfg.balls_per_world,
+                len(cfg.ball_radii),
+                self._radii_gpu,
+                cfg.velocity_range[0],
+                cfg.velocity_range[1],
+                world_data["world_half_w"],
+                world_data["world_half_h"],
+                balls["instance_id"],  # Read-only for transform indexing
+                balls["velocity_x"],
+                balls["velocity_y"],
+                balls["radius"],
+                self._transforms,
+            ],
+            device="cuda",
+        )
+
+        # Update wall transforms to match reset angles
+        walls = self.world.get_archetype("wall")
+        wp.launch(
+            kernels.update_wall_transforms,
+            dim=self.total_walls,
+            inputs=[
+                walls["instance_id"],
+                walls["local_offset_x"],
+                walls["local_offset_y"],
+                walls["world_id"],
+                world_data["world_angle"],
+                world_data["world_cos"],
+                world_data["world_sin"],
+                self._transforms,
+            ],
+            device="cuda",
+        )
 
     def render(self, time: float) -> None:
         """Render the current state."""

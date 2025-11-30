@@ -228,6 +228,93 @@ def ball_collision(
 
 
 @wp.kernel
+def expand_world_mask(
+    world_mask: wp.array(dtype=wp.bool),
+    entities_per_world: int,
+    entity_mask: wp.array(dtype=wp.bool),
+):
+    """Expand a per-world mask to a per-entity mask."""
+    tid = wp.tid()
+    wid = tid // entities_per_world
+    entity_mask[tid] = world_mask[wid]
+
+
+@wp.kernel
+def reset_world_angles(
+    mask: wp.array(dtype=wp.bool),
+    world_angle: wp.array(dtype=float),
+    world_cos: wp.array(dtype=float),
+    world_sin: wp.array(dtype=float),
+):
+    """Reset world rotation angles to zero (keeps box sizes intact)."""
+    wid = wp.tid()
+    if not mask[wid]:
+        return
+    world_angle[wid] = 0.0
+    world_cos[wid] = 1.0
+    world_sin[wid] = 0.0
+
+
+@wp.kernel
+def reset_ball_state(
+    mask: wp.array(dtype=wp.bool),
+    seed: int,
+    balls_per_world: int,
+    num_radii: int,
+    radii: wp.array(dtype=float),
+    vel_min: float,
+    vel_max: float,
+    world_half_w: wp.array(dtype=float),
+    world_half_h: wp.array(dtype=float),
+    instance_id: wp.array(dtype=int),  # Read-only, use for transform index
+    # Output arrays
+    vel_x: wp.array(dtype=float),
+    vel_y: wp.array(dtype=float),
+    radius: wp.array(dtype=float),
+    transforms: wp.array(dtype=wp.transform),
+):
+    """Reset ball positions/velocities without changing instance_id mapping."""
+    tid = wp.tid()
+    if not mask[tid]:
+        return
+
+    wid = tid // balls_per_world
+    iid = instance_id[tid]  # Use existing instance_id
+
+    rng = wp.rand_init(seed, tid)
+
+    # Random radius
+    r_idx = wp.randi(rng) % num_radii
+    r = radii[r_idx]
+
+    # World bounds
+    hw = world_half_w[wid]
+    hh = world_half_h[wid]
+
+    # Random position within bounds
+    margin_w = hw - r
+    margin_h = hh - r
+    px = wp.randf(rng) * 2.0 * margin_w - margin_w
+    py = wp.randf(rng) * 2.0 * margin_h - margin_h
+
+    # Random velocity
+    vel_range = vel_max - vel_min
+    vx = wp.randf(rng) * vel_range + vel_min
+    vy = wp.randf(rng) * vel_range + vel_min
+
+    # Write outputs
+    vel_x[tid] = vx
+    vel_y[tid] = vy
+    radius[tid] = r
+
+    # Write transform using correct instance_id
+    transforms[iid] = wp.transform(
+        wp.vec3(px, 0.0, py),
+        wp.quat(0.0, 0.0, 0.0, 1.0)
+    )
+
+
+@wp.kernel
 def reset_balls(
     mask: wp.array(dtype=wp.bool),
     seed: int,
