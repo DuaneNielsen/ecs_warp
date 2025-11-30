@@ -7,19 +7,19 @@ and are stored together for efficient GPU processing.
 
 Reset Pattern:
     ArchetypeStorage supports GPU-side reset for RL-style episode resets.
-    Register a reset kernel with entities_per_world to enable automatic
-    mask expansion from per-world to per-entity.
+    Register a reset kernel with world_id_component to enable automatic
+    mask expansion from per-world to per-entity using actual world assignments.
 
     Example:
         balls = ArchetypeStorage(BALL_ARCHETYPE, capacity=1000)
         balls.register_reset(
             reset_balls_kernel,
             lambda: [seed, radii, velocities, ...],
-            entities_per_world=32  # For mask expansion
+            world_id_component="world_id"  # Use actual world assignments
         )
 
         # Later, reset only finished episodes:
-        balls.reset(world_mask)  # Automatically expands mask
+        balls.reset(world_mask)  # Expands mask via world_id component
 """
 
 from typing import Dict, List, Tuple, FrozenSet, Iterable, Callable, Any, Optional
@@ -96,7 +96,7 @@ class ArchetypeStorage:
         # Reset kernel support
         self._reset_kernel = None
         self._reset_inputs_fn: Optional[Callable[[], List[Any]]] = None
-        self._entities_per_world: Optional[int] = None
+        self._world_id_component: Optional[str] = None
 
         # Cached mask expansion kernel
         self._expand_mask_kernel = None
@@ -136,7 +136,7 @@ class ArchetypeStorage:
         self,
         kernel,
         inputs_fn: Callable[[], List[Any]],
-        entities_per_world: Optional[int] = None,
+        world_id_component: Optional[str] = None,
     ) -> None:
         """
         Register a GPU kernel for resetting/initializing entities.
@@ -145,8 +145,10 @@ class ArchetypeStorage:
             kernel: Warp kernel with signature (entity_mask, *inputs)
             inputs_fn: Callable returning list of kernel inputs (excluding mask)
                        Called at reset time to get current values.
-            entities_per_world: If set, enables automatic mask expansion from
-                               per-world mask to per-entity mask.
+            world_id_component: Name of the component containing world IDs (e.g., "world_id").
+                               If set, enables automatic mask expansion from per-world
+                               mask to per-entity mask using the actual world assignments.
+                               This supports variable entities per world.
 
         The kernel's first argument must be mask: wp.array(dtype=wp.bool).
         When mask[i] is True, entity i should be reset.
@@ -155,20 +157,20 @@ class ArchetypeStorage:
             # Without mask expansion (kernel receives entity mask directly)
             storage.register_reset(kernel, lambda: [...])
 
-            # With mask expansion (kernel receives expanded mask)
-            storage.register_reset(kernel, lambda: [...], entities_per_world=32)
+            # With mask expansion via world_id component
+            storage.register_reset(kernel, lambda: [...], world_id_component="world_id")
         """
         self._reset_kernel = kernel
         self._reset_inputs_fn = inputs_fn
-        self._entities_per_world = entities_per_world
+        self._world_id_component = world_id_component
 
     def reset(self, mask: wp.array = None) -> None:
         """
         Reset entities on GPU.
 
         Args:
-            mask: Boolean array. Interpretation depends on entities_per_world:
-                  - If entities_per_world is set: per-world mask (auto-expanded)
+            mask: Boolean array. Interpretation depends on world_id_component:
+                  - If world_id_component is set: per-world mask (auto-expanded)
                   - Otherwise: per-entity mask (direct)
                   - If None: resets all entities
         """
@@ -178,9 +180,10 @@ class ArchetypeStorage:
         # Determine the entity mask
         if mask is None:
             entity_mask = wp.ones(self.count, dtype=wp.bool, device=self.device)
-        elif self._entities_per_world is not None:
-            # Expand per-world mask to per-entity mask
-            entity_mask = self._expand_mask(mask)
+        elif self._world_id_component is not None:
+            # Expand per-world mask to per-entity mask using the world_id component
+            world_ids = self._storage.get(self._world_id_component)
+            entity_mask = self._expand_mask(mask, world_ids)
         else:
             entity_mask = mask
 
@@ -192,8 +195,8 @@ class ArchetypeStorage:
             device=self.device,
         )
 
-    def _expand_mask(self, world_mask: wp.array) -> wp.array:
-        """Expand a per-world mask to a per-entity mask."""
+    def _expand_mask(self, world_mask: wp.array, world_ids: wp.array) -> wp.array:
+        """Expand a per-world mask to a per-entity mask using world_id component."""
         entity_mask = wp.empty(self.count, dtype=wp.bool, device=self.device)
 
         # Create and cache the kernel
@@ -201,11 +204,11 @@ class ArchetypeStorage:
             @wp.kernel
             def expand_mask(
                 world_mask: wp.array(dtype=wp.bool),
-                entities_per_world: int,
+                world_ids: wp.array(dtype=int),
                 entity_mask: wp.array(dtype=wp.bool),
             ):
                 tid = wp.tid()
-                wid = tid // entities_per_world
+                wid = world_ids[tid]
                 entity_mask[tid] = world_mask[wid]
 
             self._expand_mask_kernel = expand_mask
@@ -213,7 +216,7 @@ class ArchetypeStorage:
         wp.launch(
             self._expand_mask_kernel,
             dim=self.count,
-            inputs=[world_mask, self._entities_per_world, entity_mask],
+            inputs=[world_mask, world_ids, entity_mask],
             device=self.device,
         )
         return entity_mask

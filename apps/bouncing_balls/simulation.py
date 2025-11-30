@@ -497,7 +497,7 @@ class BouncingBallsSimulation:
             ],
         )
 
-        # 2. Archetype reset: walls (4 per world, auto mask expansion)
+        # 2. Archetype reset: walls (auto mask expansion via world_id component)
         walls.register_reset(
             kernels.reset_wall_geometry,
             lambda: [
@@ -514,10 +514,10 @@ class BouncingBallsSimulation:
                 walls["extent_h"],
                 self._transforms,
             ],
-            entities_per_world=4,
+            world_id_component="world_id",
         )
 
-        # 3. Archetype reset: balls (balls_per_world per world, auto mask expansion)
+        # 3. Archetype reset: balls (auto mask expansion via world_id component)
         balls.register_reset(
             kernels.reset_ball_state,
             lambda: [
@@ -535,7 +535,7 @@ class BouncingBallsSimulation:
                 balls["radius"],
                 self._transforms,
             ],
-            entities_per_world=cfg.balls_per_world,
+            world_id_component="world_id",
         )
 
         # 4. Visual hook: update wall mesh geometry (rendered mode only)

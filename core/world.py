@@ -289,22 +289,21 @@ class World:
     def expand_world_mask(
         self,
         world_mask: wp.array,
-        entity_count: int,
-        entities_per_world: int,
+        world_ids: wp.array,
     ) -> wp.array:
         """
-        Expand a per-world mask to a per-entity mask.
+        Expand a per-world mask to a per-entity mask using world IDs.
 
-        Useful for archetypes that need to convert world_mask to entity_mask.
+        Useful for custom reset logic that needs to convert world_mask to entity_mask.
 
         Args:
             world_mask: Boolean array of shape (num_worlds,)
-            entity_count: Total number of entities
-            entities_per_world: Entities per world (must be constant)
+            world_ids: Integer array of shape (entity_count,) containing world ID per entity
 
         Returns:
             Boolean array of shape (entity_count,)
         """
+        entity_count = world_ids.shape[0]
         entity_mask = wp.empty(entity_count, dtype=wp.bool, device=self.device)
 
         # Use cached kernel
@@ -312,11 +311,11 @@ class World:
             @wp.kernel
             def expand_mask(
                 world_mask: wp.array(dtype=wp.bool),
-                entities_per_world: int,
+                world_ids: wp.array(dtype=int),
                 entity_mask: wp.array(dtype=wp.bool),
             ):
                 tid = wp.tid()
-                wid = tid // entities_per_world
+                wid = world_ids[tid]
                 entity_mask[tid] = world_mask[wid]
 
             self._expand_mask_kernel = expand_mask
@@ -324,7 +323,7 @@ class World:
         wp.launch(
             self._expand_mask_kernel,
             dim=entity_count,
-            inputs=[world_mask, entities_per_world, entity_mask],
+            inputs=[world_mask, world_ids, entity_mask],
             device=self.device,
         )
         return entity_mask
