@@ -12,8 +12,8 @@ Usage:
     # Or directly:
     python apps/pong/main.py [options]
 
-Human play mode:
-    python -m apps.pong.main --human
+By default, runs in human play mode (single world with keyboard controls).
+Use --demo for multi-world AI demonstration mode.
 """
 
 import argparse
@@ -57,8 +57,10 @@ def parse_args():
     # Control mode
     parser.add_argument("--no-ai", action="store_true",
                         help="Disable AI paddle movement (paddles stay still)")
-    parser.add_argument("--human", action="store_true",
-                        help="Human play mode - single world with keyboard controls")
+    parser.add_argument("--human", action="store_true", default=True,
+                        help="Human play mode - single world with keyboard controls (default)")
+    parser.add_argument("--demo", action="store_true",
+                        help="Demo mode - multiple AI-controlled worlds")
 
     return parser.parse_args()
 
@@ -114,8 +116,10 @@ def main():
 
     wp.init()
 
-    # Human play mode
-    if args.human:
+    # Demo mode (multi-world AI) or human play mode (default)
+    if args.demo:
+        pass  # Continue to demo mode below
+    else:
         run_human(args)
         return
 
