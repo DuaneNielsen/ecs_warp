@@ -457,10 +457,9 @@ class PongEnvironment(Environment):
         paddle_instance_ids = []
 
         # Define colors for each side
-        # Note: Due to camera/tiled rendering, visual left/right is swapped from world coords
         paddle_colors = {
-            0: (0.2, 1.0, 0.2),  # Green for player 1 (appears on left visually)
-            1: (1.0, 0.2, 0.2),  # Red for AI (appears on right visually)
+            0: (1.0, 0.2, 0.2),  # Red for player 1 (left side)
+            1: (0.2, 1.0, 0.2),  # Green for AI (right side)
         }
 
         for i in range(total_paddles):

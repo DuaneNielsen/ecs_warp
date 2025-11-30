@@ -311,10 +311,10 @@ def apply_player1_actions(
     paddle_world_id: wp.array(dtype=int),
     paddle_side: wp.array(dtype=int),
 ):
-    """Apply action velocities to left paddles only (player 1, side == 0)."""
+    """Apply action velocities to player 1 paddles (side == 0, left side)."""
     tid = wp.tid()
 
-    # Only apply to left paddles (side == 0)
+    # Only apply to left paddles (side == 0, player 1)
     side = paddle_side[tid]
     if side != 0:
         return
@@ -567,20 +567,21 @@ def ai_track_nearest_ball(
     paddle_speed: float,
 ):
     """
-    AI paddle tracking: move right paddle (side=1) toward nearest ball.
+    AI paddle tracking: move AI paddle (side=1, right side) toward nearest ball.
 
-    For each right paddle, find the nearest active ball in its world
+    For each AI paddle, find the nearest active ball in its world
     and set velocity to move toward the ball's Y position.
     """
     tid = wp.tid()
 
-    # Only process right paddles (side == 1)
+    # Only process AI paddles (side == 1, right side)
     side = paddle_side[tid]
     if side != 1:
         return
 
     wid = paddle_world_id[tid]
     py = paddle_y[tid]
+    # Side 1 is at +paddle_x in world coordinates
     px_dist = paddle_x[wid]
 
     # Find nearest active ball in this world
@@ -603,7 +604,7 @@ def ai_track_nearest_ball(
         bx = pos[0]
         by = pos[2]  # Z in 3D = Y in 2D
 
-        # Distance from right paddle X position to ball
+        # Distance from AI paddle X position to ball
         dist = wp.abs(px_dist - bx)
 
         if dist < nearest_dist:

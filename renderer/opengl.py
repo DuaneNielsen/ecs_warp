@@ -117,6 +117,12 @@ class OpenGLRenderer:
             headless=headless,
         )
 
+        # Set light direction for top-down view
+        # Camera looks from -Y toward origin, so surfaces visible have normals toward -Y
+        # Light direction in shader is toward the light source
+        # Mirror the default direction (0.2, 0.8, 0.3) by negating Y
+        self._set_sun_direction(0.2, -0.8, 0.3)
+
         # Tile border rendering
         self._border_batch = None
         self._border_lines = []
@@ -130,6 +136,29 @@ class OpenGLRenderer:
 
         # View/projection setup
         self._setup_camera()
+
+    def _set_sun_direction(self, x: float, y: float, z: float) -> None:
+        """Set the sun/light direction and update the shader uniform."""
+        import pyglet.gl as gl
+
+        # Normalize the direction
+        length = (x*x + y*y + z*z) ** 0.5
+        if length > 0:
+            x, y, z = x/length, y/length, z/length
+
+        # Update the internal state
+        self._renderer._sun_direction = np.array([x, y, z])
+
+        # Update the shader uniform
+        # Need to use the shader and set the uniform
+        shader = self._renderer._shape_shader
+        gl.glUseProgram(shader.id)
+
+        # Create a buffer for the string (Warp's approach)
+        loc = gl.glGetUniformLocation(shader.id, b"sunDirection")
+        gl.glUniform3f(loc, x, y, z)
+
+        gl.glUseProgram(0)
 
     def _setup_tile_borders(self) -> None:
         """Create tile border lines."""
@@ -189,12 +218,13 @@ class OpenGLRenderer:
         self._label_batch = pyglet.graphics.Batch()
 
         for tile_id in range(tc.num_tiles):
-            col = tile_id % tc.grid_cols
-            row = tile_id // tc.grid_cols
+            # Warp uses column-major ordering: for i in range(ncols) for j in range(nrows)
+            col = tile_id // tc.grid_rows
+            row = tile_id % tc.grid_rows
 
-            # Center of tile, near top (pyglet y=0 is bottom)
+            # Center of tile, near top (pyglet y=0 is bottom, same as OpenGL)
             x = col * tc.tile_width + tc.tile_width // 2
-            y = self.height - (row * tc.tile_height + y_offset + font_size)
+            y = (row + 1) * tc.tile_height - y_offset - font_size
 
             label = text.Label(
                 "",
@@ -267,9 +297,9 @@ class OpenGLRenderer:
         if not HAS_PYGLET:
             return
 
-        # Top-down view
+        # Top-down view (looking from -Y so +X is screen right, +Z is screen up)
         self._view_matrix = np.array(PyMat4.look_at(
-            position=PyVec3(0.0, self.camera_height, 0.001),
+            position=PyVec3(0.0, -self.camera_height, 0.001),
             target=PyVec3(0.0, 0.0, 0.0),
             up=PyVec3(0.0, 0.0, 1.0),
         )).flatten()
