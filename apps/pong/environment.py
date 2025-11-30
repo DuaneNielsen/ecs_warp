@@ -228,20 +228,18 @@ class PongEnvironment(Environment):
         )
 
         # Paddle reset
-        total_balls = cfg.num_worlds * cfg.balls_per_world
         paddles.register_reset(
             kernels.reset_paddles,
             lambda: [
                 cfg.paddles_per_world,
                 cfg.paddle_half_height,
                 world_data["paddle_x"],
-                total_balls,
                 paddles["paddle_y"],
                 paddles["paddle_vel"],
                 paddles["paddle_half_height"],
                 paddles["paddle_side"],
                 paddles["world_id"],
-                paddles["instance_id"],
+                paddles["instance_id"],  # Read existing, don't overwrite
                 self._transforms,
             ],
             world_id_component="world_id",
@@ -402,10 +400,10 @@ class PongEnvironment(Environment):
         ball_asset = self._assets.create_sphere("ball", radius=cfg.ball_radius)
         renderer.register_asset(ball_asset, color=(1.0, 1.0, 1.0))
 
-        # Paddle asset (tall thin box)
+        # Paddle asset (single asset, per-instance colors via create_instances)
         paddle_extents = (cfg.paddle_width / 2, 10.0, cfg.paddle_half_height)
         paddle_asset = self._assets.create_box("paddle", extents=paddle_extents)
-        renderer.register_asset(paddle_asset, color=(0.8, 0.8, 0.8))
+        renderer.register_asset(paddle_asset, color=(0.5, 0.5, 0.5))  # Default (overridden per-instance)
 
         # Wall assets (top and bottom)
         wall_half_w = cfg.arena_half_w + 10.0
@@ -430,16 +428,21 @@ class PongEnvironment(Environment):
         # Update ball instance_id component
         balls.set_data("instance_id", np.array(ball_instance_ids, dtype=np.int32))
 
-        # Create paddle instances
+        # Create paddle instances with per-instance colors
         paddles = self.world.get_archetype("paddle")
         total_paddles = cfg.num_worlds * cfg.paddles_per_world
         paddle_instance_ids = []
 
+        # Define colors for each side
+        paddle_colors = {
+            0: (1.0, 0.2, 0.2),  # Red for left (-x)
+            1: (0.2, 1.0, 0.2),  # Green for right (+x)
+        }
+
         for i in range(total_paddles):
             wid = i // cfg.paddles_per_world
             side = i % cfg.paddles_per_world
-            # Left paddle blue-ish, right paddle red-ish
-            color = (0.3, 0.5, 1.0) if side == 0 else (1.0, 0.4, 0.3)
+            color = paddle_colors[side]
             ids = renderer.create_instances(
                 paddle_asset.id, count=1, tile_id=wid,
                 colors=[color]

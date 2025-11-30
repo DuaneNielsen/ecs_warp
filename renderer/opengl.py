@@ -162,6 +162,44 @@ class OpenGLRenderer:
         gl.glViewport(0, 0, self.width, self.height)
         self._border_batch.draw()
 
+    def _render_box_with_color(
+        self,
+        name: str,
+        pos: Tuple[float, float, float],
+        rot: Tuple[float, float, float, float],
+        extents: Tuple[float, float, float],
+        color: Tuple[float, float, float],
+        parent_body: str,
+    ) -> int:
+        """
+        Render a box with proper per-instance color support.
+
+        WORKAROUND for Warp bug: render_box doesn't pass colors to add_shape_instance,
+        so all boxes with the same extents get the first registered color.
+
+        This method includes color in the geometry hash so different colors
+        get different shapes, ensuring correct per-instance colors.
+        """
+        r = self._renderer
+
+        # Include color in hash (rounded to avoid float precision issues)
+        color_key = tuple(round(c * 1000) for c in color)
+        geo_hash = hash(("box_colored", tuple(extents), color_key))
+
+        # Check if shape already exists
+        if geo_hash in r._shape_geo_hash:
+            shape = r._shape_geo_hash[geo_hash]
+        else:
+            # Create new shape with color
+            vertices, indices = r._create_box_mesh(extents)
+            shape = r.register_shape(geo_hash, vertices, indices, color1=color, color2=color)
+
+        # Add instance with explicit colors
+        body = r._resolve_body_id(parent_body)
+        r.add_shape_instance(name, shape, body, pos, rot, color1=color, color2=color)
+
+        return shape
+
     def _setup_camera(self) -> None:
         """Setup view and projection matrices."""
         if not HAS_PYGLET:
@@ -280,7 +318,9 @@ class OpenGLRenderer:
 
         elif asset.asset_type == AssetType.BOX:
             box = asset  # type: BoxAsset
-            self._renderer.render_box(
+            # WORKAROUND for Warp bug: render_box doesn't pass colors to add_shape_instance
+            # We include color in geo_hash to ensure different colors get different shapes
+            self._render_box_with_color(
                 name=shape_name,
                 pos=(0.0, 0.0, 0.0),
                 rot=(0.0, 0.0, 0.0, 1.0),
@@ -291,8 +331,8 @@ class OpenGLRenderer:
 
         elif asset.asset_type == AssetType.PLANE:
             plane = asset  # type: PlaneAsset
-            # Render as thin box
-            self._renderer.render_box(
+            # Render as thin box (using color-aware method)
+            self._render_box_with_color(
                 name=shape_name,
                 pos=(0.0, 0.0, 0.0),
                 rot=(0.0, 0.0, 0.0, 1.0),

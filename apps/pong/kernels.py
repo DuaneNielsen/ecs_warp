@@ -401,14 +401,13 @@ def reset_paddles(
     paddles_per_world: int,
     paddle_half_height_val: float,
     paddle_x: wp.array(dtype=float),
-    num_balls: int,  # Offset for instance IDs
     # Outputs
     paddle_y: wp.array(dtype=float),
     paddle_vel: wp.array(dtype=float),
     paddle_half_height: wp.array(dtype=float),
     paddle_side: wp.array(dtype=int),
     paddle_world_id: wp.array(dtype=int),
-    paddle_instance_id: wp.array(dtype=int),
+    paddle_instance_id: wp.array(dtype=int),  # Read existing, don't overwrite
     transforms: wp.array(dtype=wp.transform),
 ):
     """Reset paddle positions to center."""
@@ -422,15 +421,16 @@ def reset_paddles(
     px_dist = paddle_x[wid]
     px = -px_dist if side == 0 else px_dist
 
-    # Write outputs
+    # Write outputs (instance_id is preserved from initial setup)
     paddle_y[tid] = 0.0
     paddle_vel[tid] = 0.0
     paddle_half_height[tid] = paddle_half_height_val
     paddle_side[tid] = side
     paddle_world_id[tid] = wid
-    paddle_instance_id[tid] = num_balls + tid
+    # Don't overwrite paddle_instance_id - it was set correctly during renderer setup
 
-    transforms[num_balls + tid] = wp.transform(
+    iid = paddle_instance_id[tid]
+    transforms[iid] = wp.transform(
         wp.vec3(px, 0.0, 0.0),
         wp.quat(0.0, 0.0, 0.0, 1.0)
     )
