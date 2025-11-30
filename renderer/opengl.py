@@ -81,12 +81,14 @@ class OpenGLRenderer:
         tile_config: Optional[TileConfig] = None,
         camera_height: float = 500.0,
         headless: bool = False,
+        world_bounds: Optional[Tuple[float, float]] = None,
     ):
         self.width = width
         self.height = height
         self.camera_height = camera_height
         self.tile_config = tile_config
         self.headless = headless
+        self.world_bounds = world_bounds  # (half_w, half_h) in physics units
 
         # Asset registry
         self._assets: Dict[int, Asset] = {}
@@ -172,8 +174,11 @@ class OpenGLRenderer:
             up=PyVec3(0.0, 0.0, 1.0),
         )).flatten()
 
-        # Projection matches physics coordinates (tile dimensions = physics units)
-        if self.tile_config:
+        # Projection: use world_bounds if provided, else tile/screen dimensions
+        if self.world_bounds:
+            half_w = self.world_bounds[0] * 1.1
+            half_h = self.world_bounds[1] * 1.1
+        elif self.tile_config:
             tc = self.tile_config
             half_w = (tc.tile_width / 2) * 1.1
             half_h = (tc.tile_height / 2) * 1.1

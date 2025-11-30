@@ -6,12 +6,15 @@ This module contains NO application-specific code.
 
 Usage:
     from core import ComponentType, Archetype, System, World, AssetLibrary
+    from core import Environment, ObservationSpec, Observation
 
 Key Patterns:
     - World.step(dt): Execute one physics frame
     - World.reset(world_mask): Reset entities with per-world mask support
     - ArchetypeStorage.register_reset(): Register GPU reset kernels
     - World.add_visual_hook(): Register visual update callbacks
+    - Environment.reset() -> Observation: RL reset with zero-copy DLPack export
+    - Environment.step(actions) -> (Observation, reward, done): RL step
 """
 
 from .component import ComponentType, ComponentStorage
@@ -28,6 +31,7 @@ from .asset import (
     MeshAsset,
     AssetLibrary,
 )
+from .environment import Environment, ObservationSpec, Observation
 
 __all__ = [
     # Components
@@ -43,6 +47,10 @@ __all__ = [
     # World
     "World",
     "VisualUpdateHook",
+    # Environment (RL interface)
+    "Environment",
+    "ObservationSpec",
+    "Observation",
     # Assets
     "AssetType",
     "Asset",

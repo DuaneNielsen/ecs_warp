@@ -128,6 +128,9 @@ class ArchetypeStorage:
     def __getitem__(self, name: str) -> wp.array:
         return self.get(name)
 
+    def __contains__(self, name: str) -> bool:
+        return self.has(name)
+
     def get_arrays(self) -> Dict[str, wp.array]:
         """Get all component arrays as a dict. Useful for kernel inputs."""
         return {name: self._storage.get(name) for name in self.archetype._signature}

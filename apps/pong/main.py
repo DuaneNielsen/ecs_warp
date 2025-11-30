@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""
+Pong - Multi-ball Pong Game
+
+A GPU-accelerated Pong game with parallel worlds.
+Balls disappear when they exit past paddles.
+Game resets when all balls are gone.
+
+Usage:
+    python -m apps.pong.main [options]
+
+    # Or directly:
+    python apps/pong/main.py [options]
+"""
+
+import argparse
+import time
+
+import numpy as np
+import warp as wp
+
+from .environment import PongEnvironment, PongConfig
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Multi-ball Pong Game")
+
+    # World settings
+    parser.add_argument("--num-worlds", type=int, default=16,
+                        help="Number of parallel game worlds (default: 16)")
+    parser.add_argument("--balls", type=int, default=4,
+                        help="Balls per world (default: 4)")
+
+    # Display settings
+    parser.add_argument("--width", type=int, default=1200,
+                        help="Window width (default: 1200)")
+    parser.add_argument("--height", type=int, default=900,
+                        help="Window height (default: 900)")
+    parser.add_argument("--cols", type=int, default=4,
+                        help="Grid columns (default: 4)")
+    parser.add_argument("--rows", type=int, default=4,
+                        help="Grid rows (default: 4)")
+
+    # Game settings
+    parser.add_argument("--ball-speed-min", type=float, default=150.0,
+                        help="Minimum ball speed (default: 150)")
+    parser.add_argument("--ball-speed-max", type=float, default=250.0,
+                        help="Maximum ball speed (default: 250)")
+    parser.add_argument("--paddle-speed", type=float, default=200.0,
+                        help="Paddle speed (default: 200)")
+
+    # Control mode
+    parser.add_argument("--no-ai", action="store_true",
+                        help="Disable AI paddle movement (paddles stay still)")
+
+    return parser.parse_args()
+
+
+def main():
+    args = parse_args()
+
+    wp.init()
+
+    config = PongConfig(
+        num_worlds=args.num_worlds,
+        balls_per_world=args.balls,
+        screen_width=args.width,
+        screen_height=args.height,
+        grid_cols=args.cols,
+        grid_rows=args.rows,
+        ball_speed_min=args.ball_speed_min,
+        ball_speed_max=args.ball_speed_max,
+        paddle_speed=args.paddle_speed,
+    )
+
+    env = PongEnvironment(config, render=True)
+    obs = env.reset()
+
+    num_paddles = config.num_worlds * config.paddles_per_world
+
+    print("=" * 50)
+    print("Pong - Multi-ball Game")
+    print("=" * 50)
+    print(f"Worlds: {config.num_worlds}")
+    print(f"Balls per world: {config.balls_per_world}")
+    print(f"Grid: {config.grid_cols}x{config.grid_rows}")
+    print()
+    print("Balls disappear when they exit past paddles.")
+    print("Game resets when all balls are gone.")
+    print()
+    print("Close window to exit.")
+    print("=" * 50)
+
+    frame = 0
+    start_time = time.perf_counter()
+
+    while env.is_running():
+        if args.no_ai:
+            # No paddle movement
+            actions = np.zeros(num_paddles, dtype=np.float32)
+        else:
+            # Simple AI: oscillating paddle movement
+            actions = np.sin(frame * 0.03 + np.arange(num_paddles) * 0.5) * config.paddle_speed * 0.8
+            actions = actions.astype(np.float32)
+
+        actions_gpu = wp.array(actions, device="cuda")
+
+        obs, reward, done = env.step(actions_gpu)
+        env.render()
+
+        # Reset finished worlds
+        if done.numpy().any():
+            env.reset(done)
+
+        frame += 1
+        time.sleep(1/60)  # Cap at 60 FPS
+
+    elapsed = time.perf_counter() - start_time
+    print(f"\nRan {frame} frames in {elapsed:.1f}s ({frame/elapsed:.1f} FPS)")
+
+    env.close()
+
+
+if __name__ == "__main__":
+    main()
