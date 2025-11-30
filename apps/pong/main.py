@@ -90,6 +90,7 @@ def run_human(args):
         KeyBinding(key.DOWN, "v", action_index=0, value=-config.paddle_speed),
     ]
 
+    # HumanPlayer handles window resizing and keyboard overlay
     player = HumanPlayer(env, bindings, action_size=1)
 
     print("=" * 50)

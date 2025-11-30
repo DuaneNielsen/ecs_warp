@@ -372,18 +372,7 @@ class PongEnvironment(Environment):
         return self._reward_right
 
     def render(self) -> None:
-        """Render frame with score display."""
-        if self._render_mode and self._renderer is not None:
-            # Update score labels
-            world_data = self.world.get_resource_storage("world_data")
-            score_left = world_data["score_left"].numpy()
-            score_right = world_data["score_right"].numpy()
-
-            for wid in range(self.config.num_worlds):
-                score_text = f"{int(score_left[wid])} - {int(score_right[wid])}"
-                self._renderer.update_tile_label(wid, score_text)
-
-        # Call parent render
+        """Render frame."""
         super().render()
 
     # =========================================================================
@@ -405,6 +394,7 @@ class PongEnvironment(Environment):
             tile_height=tile_height,
             grid_cols=cfg.grid_cols,
             grid_rows=cfg.grid_rows,
+            draw_borders=False,
         )
 
         # Create renderer with world bounds for correct camera projection
