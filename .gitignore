@@ -25,3 +25,4 @@ Thumbs.db
 # Compiled shaders in root (keep shaders/*.spv)
 /vert.spv
 /frag.spv
+imgui.ini
