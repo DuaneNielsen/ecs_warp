@@ -18,7 +18,7 @@ from core.asset import (
 
 try:
     import pyglet
-    from pyglet import shapes
+    from pyglet import shapes, text
     from pyglet.math import Mat4 as PyMat4, Vec3 as PyVec3
     HAS_PYGLET = True
 except ImportError:
@@ -121,6 +121,10 @@ class OpenGLRenderer:
         self._border_batch = None
         self._border_lines = []
 
+        # Tile text labels
+        self._label_batch = None
+        self._tile_labels: List[any] = []  # pyglet.text.Label objects
+
         if tile_config and tile_config.draw_borders and HAS_PYGLET and not headless:
             self._setup_tile_borders()
 
@@ -161,6 +165,64 @@ class OpenGLRenderer:
         import pyglet.gl as gl
         gl.glViewport(0, 0, self.width, self.height)
         self._border_batch.draw()
+
+    def create_tile_labels(
+        self,
+        font_name: str = "Arial",
+        font_size: int = 14,
+        color: Tuple[int, int, int, int] = (255, 255, 255, 255),
+        y_offset: int = 5,
+    ) -> None:
+        """
+        Create text labels for each tile (centered at top).
+
+        Args:
+            font_name: Font to use
+            font_size: Font size in points
+            color: RGBA color tuple
+            y_offset: Pixels from top of tile
+        """
+        if not HAS_PYGLET or not self.tile_config or self.headless:
+            return
+
+        tc = self.tile_config
+        self._label_batch = pyglet.graphics.Batch()
+
+        for tile_id in range(tc.num_tiles):
+            col = tile_id % tc.grid_cols
+            row = tile_id // tc.grid_cols
+
+            # Center of tile, near top (pyglet y=0 is bottom)
+            x = col * tc.tile_width + tc.tile_width // 2
+            y = self.height - (row * tc.tile_height + y_offset + font_size)
+
+            label = text.Label(
+                "",
+                font_name=font_name,
+                font_size=font_size,
+                x=x,
+                y=y,
+                anchor_x="center",
+                anchor_y="top",
+                color=color,
+                batch=self._label_batch,
+            )
+            self._tile_labels.append(label)
+
+        # Register draw callback
+        self._renderer.render_2d_callbacks.append(self._draw_labels)
+
+    def update_tile_label(self, tile_id: int, label_text: str) -> None:
+        """Update the text of a tile's label."""
+        if tile_id < len(self._tile_labels):
+            self._tile_labels[tile_id].text = label_text
+
+    def _draw_labels(self) -> None:
+        """Draw tile labels."""
+        if self._label_batch:
+            import pyglet.gl as gl
+            gl.glViewport(0, 0, self.width, self.height)
+            self._label_batch.draw()
 
     def _render_box_with_color(
         self,

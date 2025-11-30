@@ -371,6 +371,21 @@ class PongEnvironment(Environment):
         """Get right player rewards (opposite of left)."""
         return self._reward_right
 
+    def render(self) -> None:
+        """Render frame with score display."""
+        if self._render_mode and self._renderer is not None:
+            # Update score labels
+            world_data = self.world.get_resource_storage("world_data")
+            score_left = world_data["score_left"].numpy()
+            score_right = world_data["score_right"].numpy()
+
+            for wid in range(self.config.num_worlds):
+                score_text = f"{int(score_left[wid])} - {int(score_right[wid])}"
+                self._renderer.update_tile_label(wid, score_text)
+
+        # Call parent render
+        super().render()
+
     # =========================================================================
     # Rendering
     # =========================================================================
@@ -481,6 +496,9 @@ class PongEnvironment(Environment):
 
         # Set wall transforms (static)
         self._set_wall_transforms(cfg.arena_half_h)
+
+        # Create score labels for each tile
+        renderer.create_tile_labels(font_size=16, color=(255, 255, 255, 255))
 
         return renderer
 
