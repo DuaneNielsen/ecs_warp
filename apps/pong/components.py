@@ -21,6 +21,8 @@ from core import ComponentType
 # Ball Components
 # =============================================================================
 
+BALL_X = ComponentType("ball_x", float, 0.0)  # Ball X position (for observations)
+BALL_Y = ComponentType("ball_y", float, 0.0)  # Ball Y position (for observations)
 BALL_VEL_X = ComponentType("ball_vel_x", float, 100.0)
 BALL_VEL_Y = ComponentType("ball_vel_y", float, 0.0)
 BALL_RADIUS = ComponentType("ball_radius", float, 5.0)

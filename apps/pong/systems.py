@@ -15,7 +15,7 @@ class BallPhysicsSystem(System):
     """Move balls and bounce off top/bottom walls."""
 
     name = "ball_physics"
-    components = {"ball_vel_x", "ball_vel_y", "ball_radius", "ball_active", "world_id", "instance_id"}
+    components = {"ball_x", "ball_y", "ball_vel_x", "ball_vel_y", "ball_radius", "ball_active", "world_id", "instance_id"}
 
     def __init__(self, transforms: wp.array):
         super().__init__()
@@ -29,6 +29,8 @@ class BallPhysicsSystem(System):
             kernels.ball_physics,
             dim=balls.count,
             inputs=[
+                balls["ball_x"],
+                balls["ball_y"],
                 balls["ball_vel_x"],
                 balls["ball_vel_y"],
                 balls["ball_radius"],
@@ -80,7 +82,7 @@ class BallPaddleCollisionSystem(System):
     """Handle ball-paddle collisions."""
 
     name = "ball_paddle_collision"
-    components = {"ball_vel_x", "ball_vel_y", "ball_radius", "ball_active"}
+    components = {"ball_x", "ball_y", "ball_vel_x", "ball_vel_y", "ball_radius", "ball_active"}
 
     def __init__(self, transforms: wp.array, paddles_per_world: int = 2):
         super().__init__()
@@ -96,6 +98,8 @@ class BallPaddleCollisionSystem(System):
             kernels.ball_paddle_collision,
             dim=balls.count,
             inputs=[
+                balls["ball_x"],
+                balls["ball_y"],
                 balls["ball_vel_x"],
                 balls["ball_vel_y"],
                 balls["ball_radius"],
@@ -117,7 +121,7 @@ class GoalSystem(System):
     """Check for goals, deactivate balls, and update flags."""
 
     name = "goal_check"
-    components = {"ball_radius", "ball_active", "world_id", "instance_id"}
+    components = {"ball_x", "ball_y", "ball_radius", "ball_active", "world_id", "instance_id"}
 
     def __init__(self, transforms: wp.array):
         super().__init__()
@@ -131,6 +135,8 @@ class GoalSystem(System):
             kernels.check_goals,
             dim=balls.count,
             inputs=[
+                balls["ball_x"],
+                balls["ball_y"],
                 balls["ball_radius"],
                 balls["ball_active"],
                 balls["world_id"],

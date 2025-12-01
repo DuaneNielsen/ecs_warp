@@ -22,6 +22,8 @@ import warp as wp
 @wp.kernel
 def ball_physics(
     # Ball state
+    ball_x: wp.array(dtype=float),
+    ball_y: wp.array(dtype=float),
     ball_vel_x: wp.array(dtype=float),
     ball_vel_y: wp.array(dtype=float),
     ball_radius: wp.array(dtype=float),
@@ -49,11 +51,9 @@ def ball_physics(
     iid = ball_instance_id[tid]
     wid = ball_world_id[tid]
 
-    # Read position from transform
-    t = transforms[iid]
-    pos = wp.transform_get_translation(t)
-    px = pos[0]
-    py = pos[2]  # Z in 3D = Y in 2D
+    # Read position from component
+    px = ball_x[tid]
+    py = ball_y[tid]
 
     vx = ball_vel_x[tid]
     vy = ball_vel_y[tid]
@@ -72,7 +72,9 @@ def ball_physics(
         py = hh - r
         vy = -vy
 
-    # Write back
+    # Write back position to component and transform
+    ball_x[tid] = px
+    ball_y[tid] = py
     ball_vel_y[tid] = vy
     transforms[iid] = wp.transform(
         wp.vec3(px, 0.0, py),
@@ -134,6 +136,8 @@ def paddle_physics(
 @wp.kernel
 def ball_paddle_collision(
     # Ball state
+    ball_x: wp.array(dtype=float),
+    ball_y: wp.array(dtype=float),
     ball_vel_x: wp.array(dtype=float),
     ball_vel_y: wp.array(dtype=float),
     ball_radius: wp.array(dtype=float),
@@ -165,11 +169,9 @@ def ball_paddle_collision(
     iid = ball_instance_id[tid]
     wid = ball_world_id[tid]
 
-    # Read ball position
-    t = transforms[iid]
-    pos = wp.transform_get_translation(t)
-    bx = pos[0]
-    by = pos[2]
+    # Read ball position from component
+    bx = ball_x[tid]
+    by = ball_y[tid]
 
     vx = ball_vel_x[tid]
     vy = ball_vel_y[tid]
@@ -218,7 +220,9 @@ def ball_paddle_collision(
                     vx = -speed * wp.cos(angle_factor)
                     vy = speed * wp.sin(angle_factor) + vy * 0.5
 
-    # Write back
+    # Write back to component and transform
+    ball_x[tid] = bx
+    ball_y[tid] = by
     ball_vel_x[tid] = vx
     ball_vel_y[tid] = vy
     transforms[iid] = wp.transform(
@@ -230,6 +234,8 @@ def ball_paddle_collision(
 @wp.kernel
 def check_goals(
     # Ball state
+    ball_x: wp.array(dtype=float),
+    ball_y: wp.array(dtype=float),
     ball_radius: wp.array(dtype=float),
     ball_active: wp.array(dtype=int),
     ball_world_id: wp.array(dtype=int),
@@ -257,9 +263,7 @@ def check_goals(
     iid = ball_instance_id[tid]
     wid = ball_world_id[tid]
 
-    t = transforms[iid]
-    pos = wp.transform_get_translation(t)
-    bx = pos[0]
+    bx = ball_x[tid]
     r = ball_radius[tid]
     hw = arena_half_w[wid]
 
@@ -269,6 +273,8 @@ def check_goals(
         wp.atomic_sub(active_balls, wid, 1)
         ball_active[tid] = 0
         # Move ball off-screen so it doesn't render
+        ball_x[tid] = 0.0
+        ball_y[tid] = -1000.0
         transforms[iid] = wp.transform(
             wp.vec3(0.0, -1000.0, 0.0),
             wp.quat(0.0, 0.0, 0.0, 1.0)
@@ -280,6 +286,8 @@ def check_goals(
         wp.atomic_sub(active_balls, wid, 1)
         ball_active[tid] = 0
         # Move ball off-screen so it doesn't render
+        ball_x[tid] = 0.0
+        ball_y[tid] = -1000.0
         transforms[iid] = wp.transform(
             wp.vec3(0.0, -1000.0, 0.0),
             wp.quat(0.0, 0.0, 0.0, 1.0)
@@ -339,6 +347,8 @@ def reset_balls(
     arena_half_w: wp.array(dtype=float),
     arena_half_h: wp.array(dtype=float),
     # Outputs
+    ball_x: wp.array(dtype=float),
+    ball_y: wp.array(dtype=float),
     ball_vel_x: wp.array(dtype=float),
     ball_vel_y: wp.array(dtype=float),
     ball_radius: wp.array(dtype=float),
@@ -401,6 +411,8 @@ def reset_balls(
     vy = speed * wp.sin(angle)
 
     # Write outputs
+    ball_x[tid] = px
+    ball_y[tid] = py
     ball_vel_x[tid] = vx
     ball_vel_y[tid] = vy
     ball_radius[tid] = ball_radius_val
@@ -540,6 +552,53 @@ def check_done(
     """Check if game is over (all balls are gone)."""
     wid = wp.tid()
     done[wid] = active_balls[wid] <= 0
+
+
+# =============================================================================
+# Observation Normalization Kernels
+# =============================================================================
+
+
+@wp.kernel
+def normalize_ball_obs(
+    ball_x: wp.array(dtype=float),
+    ball_y: wp.array(dtype=float),
+    ball_world_id: wp.array(dtype=int),
+    arena_half_w: wp.array(dtype=float),
+    arena_half_h: wp.array(dtype=float),
+    # Outputs (normalized to 0..1)
+    ball_x_norm: wp.array(dtype=float),
+    ball_y_norm: wp.array(dtype=float),
+):
+    """Normalize ball positions to [0, 1] range (clamped)."""
+    tid = wp.tid()
+    wid = ball_world_id[tid]
+    hw = arena_half_w[wid]
+    hh = arena_half_h[wid]
+
+    # Map from [-half, half] to [0, 1] and clamp to handle out-of-bounds balls
+    x_norm = (ball_x[tid] + hw) / (2.0 * hw)
+    y_norm = (ball_y[tid] + hh) / (2.0 * hh)
+    ball_x_norm[tid] = wp.clamp(x_norm, 0.0, 1.0)
+    ball_y_norm[tid] = wp.clamp(y_norm, 0.0, 1.0)
+
+
+@wp.kernel
+def normalize_paddle_obs(
+    paddle_y: wp.array(dtype=float),
+    paddle_world_id: wp.array(dtype=int),
+    arena_half_h: wp.array(dtype=float),
+    # Output (normalized to 0..1)
+    paddle_y_norm: wp.array(dtype=float),
+):
+    """Normalize paddle Y position to [0, 1] range (clamped)."""
+    tid = wp.tid()
+    wid = paddle_world_id[tid]
+    hh = arena_half_h[wid]
+
+    # Map from [-half_h, half_h] to [0, 1] and clamp
+    y_norm = (paddle_y[tid] + hh) / (2.0 * hh)
+    paddle_y_norm[tid] = wp.clamp(y_norm, 0.0, 1.0)
 
 
 # =============================================================================

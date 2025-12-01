@@ -17,7 +17,7 @@ from core import World, Environment, ObservationSpec, Observation, AssetLibrary
 from renderer import OpenGLRenderer, TileConfig
 
 from .components import (
-    BALL_VEL_X, BALL_VEL_Y, BALL_RADIUS, BALL_ACTIVE,
+    BALL_X, BALL_Y, BALL_VEL_X, BALL_VEL_Y, BALL_RADIUS, BALL_ACTIVE,
     PADDLE_Y, PADDLE_VEL, PADDLE_HALF_HEIGHT, PADDLE_SIDE,
     WORLD_ID, INSTANCE_ID,
     ARENA_HALF_W, ARENA_HALF_H, PADDLE_X, PADDLE_WIDTH,
@@ -72,9 +72,20 @@ class PongEnvironment(Environment):
     Multi-world Pong environment for RL training.
 
     Observation space (per world):
-        - ball_x, ball_y: Ball position (normalized to [-1, 1])
-        - ball_vel_x, ball_vel_y: Ball velocity (normalized)
-        - paddle_left_y, paddle_right_y: Paddle positions (normalized)
+        Raw positions:
+        - ball_x, ball_y: Ball position in world coordinates
+        - paddle_y: Paddle Y positions
+
+        Normalized positions (0.0 to 1.0):
+        - ball_x_norm, ball_y_norm: Ball position normalized to [0, 1]
+        - paddle_y_norm: Paddle Y position normalized to [0, 1]
+
+        Other:
+        - ball_vel_x, ball_vel_y: Ball velocity
+        - ball_radius: Ball radius
+        - paddle_side: Paddle side (0 = left, 1 = right)
+        - arena_half_w, arena_half_h: Arena dimensions
+        - score_left, score_right: Current scores
 
     Action space (per world):
         - 1 continuous value in [-1, 1] for player 1 (left) paddle velocity
@@ -96,9 +107,11 @@ class PongEnvironment(Environment):
         # Build world first (needed before super().__init__)
         self._build_world()
 
-        # Define observation spec
+        # Define observation spec (raw positions - normalized versions provided via _gather_observation)
         obs_spec = ObservationSpec(
             components={
+                "ball_x": ("ball", "ball_x"),
+                "ball_y": ("ball", "ball_y"),
                 "ball_vel_x": ("ball", "ball_vel_x"),
                 "ball_vel_y": ("ball", "ball_vel_y"),
                 "ball_radius": ("ball", "ball_radius"),
@@ -129,6 +142,13 @@ class PongEnvironment(Environment):
             dtype=float,
             device="cuda",
         )
+
+        # Normalized observation buffers
+        total_balls = self.config.num_worlds * self.config.balls_per_world
+        total_paddles = self.config.num_worlds * self.config.paddles_per_world
+        self._ball_x_norm = wp.zeros(total_balls, dtype=float, device="cuda")
+        self._ball_y_norm = wp.zeros(total_balls, dtype=float, device="cuda")
+        self._paddle_y_norm = wp.zeros(total_paddles, dtype=float, device="cuda")
 
     def _build_world(self) -> None:
         """Construct the ECS world."""
@@ -224,6 +244,8 @@ class PongEnvironment(Environment):
                 cfg.ball_speed_max,
                 world_data["arena_half_w"],
                 world_data["arena_half_h"],
+                balls["ball_x"],
+                balls["ball_y"],
                 balls["ball_vel_x"],
                 balls["ball_vel_y"],
                 balls["ball_radius"],
@@ -266,6 +288,57 @@ class PongEnvironment(Environment):
         """
         self.world.reset(world_mask)
         return self._gather_observation()
+
+    def _gather_observation(self) -> Observation:
+        """
+        Gather observation with normalized positions.
+
+        Returns observation with normalized ball/paddle positions in [0, 1]:
+        - ball_x_norm, ball_y_norm: Ball position normalized
+        - paddle_y_norm: Paddle Y position normalized
+        """
+        # Get base observation from parent
+        obs = super()._gather_observation()
+
+        balls = self.world.get_archetype("ball")
+        paddles = self.world.get_archetype("paddle")
+        world_data = self.world.get_resource_storage("world_data")
+
+        # Normalize ball positions
+        wp.launch(
+            kernels.normalize_ball_obs,
+            dim=balls.count,
+            inputs=[
+                balls["ball_x"],
+                balls["ball_y"],
+                balls["world_id"],
+                world_data["arena_half_w"],
+                world_data["arena_half_h"],
+                self._ball_x_norm,
+                self._ball_y_norm,
+            ],
+            device="cuda",
+        )
+
+        # Normalize paddle positions
+        wp.launch(
+            kernels.normalize_paddle_obs,
+            dim=paddles.count,
+            inputs=[
+                paddles["paddle_y"],
+                paddles["world_id"],
+                world_data["arena_half_h"],
+                self._paddle_y_norm,
+            ],
+            device="cuda",
+        )
+
+        # Add normalized arrays to observation
+        obs.arrays["ball_x_norm"] = self._ball_x_norm
+        obs.arrays["ball_y_norm"] = self._ball_y_norm
+        obs.arrays["paddle_y_norm"] = self._paddle_y_norm
+
+        return obs
 
     def step(
         self,

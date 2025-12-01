@@ -8,6 +8,8 @@ from core import Archetype
 
 from .components import (
     # Ball
+    BALL_X,
+    BALL_Y,
     BALL_VEL_X,
     BALL_VEL_Y,
     BALL_RADIUS,
@@ -26,6 +28,8 @@ from .components import (
 BALL_ARCHETYPE = Archetype(
     "ball",
     [
+        BALL_X,
+        BALL_Y,
         BALL_VEL_X,
         BALL_VEL_Y,
         BALL_RADIUS,
