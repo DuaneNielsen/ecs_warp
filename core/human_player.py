@@ -274,6 +274,10 @@ class HumanPlayer:
         # Track pressed keys
         self._pressed_keys: Set[int] = set()
 
+        # Reward tracking
+        self._episode_reward: float = 0.0
+        self._reward_label: Optional[text.Label] = None
+
         # Build key lookup
         self._key_to_binding = {b.key: b for b in bindings}
         self._bound_keys = set(self._key_to_binding.keys())
@@ -351,6 +355,19 @@ class HumanPlayer:
                 batch=self._overlay_batch,
             )
 
+        # Reward indicator (top-right of keyboard area)
+        self._reward_label = text.Label(
+            "Reward: 0",
+            font_name="Arial Bold",
+            font_size=14,
+            x=self._window_width - KEY_PADDING,
+            y=KEYBOARD_HEIGHT - KEY_PADDING,
+            anchor_x="right",
+            anchor_y="top",
+            color=(100, 220, 100, 255),
+            batch=self._overlay_batch,
+        )
+
         # Register draw callback
         self.env.renderer.add_overlay_callback(self._draw_overlay)
 
@@ -427,6 +444,7 @@ class HumanPlayer:
             target_fps: Target frames per second (default 60)
         """
         obs = self.env.reset()
+        self._episode_reward = 0.0
         frame_time = 1.0 / target_fps
 
         while self.env.is_running():
@@ -435,6 +453,11 @@ class HumanPlayer:
             actions = self._compute_actions()
             obs, reward, done = self.env.step(actions)
 
+            # Accumulate reward and update display
+            step_reward = float(reward.numpy()[0])
+            self._episode_reward += step_reward
+            self._reward_label.text = f"Reward: {self._episode_reward:.1f}"
+
             # Set viewport for 3D scene to render above keyboard area
             gl.glViewport(0, KEYBOARD_HEIGHT, self._game_width, self._game_height)
 
@@ -442,6 +465,7 @@ class HumanPlayer:
 
             if done.numpy()[0]:
                 obs = self.env.reset()
+                self._episode_reward = 0.0
 
             elapsed = time.perf_counter() - frame_start
             sleep_time = frame_time - elapsed
