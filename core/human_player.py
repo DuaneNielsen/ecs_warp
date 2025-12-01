@@ -265,9 +265,9 @@ class HumanPlayer:
         self.bindings = bindings
         self.action_size = action_size
 
-        # Store dimensions
-        self._game_width = env._renderer.width
-        self._game_height = env._renderer.height
+        # Store dimensions (using Environment's facade properties)
+        self._game_width = env.render_width
+        self._game_height = env.render_height
         self._window_width = self._game_width
         self._window_height = self._game_height + KEYBOARD_HEIGHT
 
@@ -293,17 +293,13 @@ class HumanPlayer:
 
     def _setup_window_layout(self) -> None:
         """Configure window size and game viewport position."""
-        warp_renderer = self.env._renderer._renderer
+        renderer = self.env.renderer
 
         # Resize window to add space for keyboard at bottom
-        warp_renderer.window.set_size(self._window_width, self._window_height)
+        renderer.set_window_size(self._window_width, self._window_height)
 
         # Offset the game tile viewport to render above keyboard area
-        # tile_position=(x, y) sets where the tile renders in the window
-        warp_renderer.update_tile(
-            tile_id=0,
-            tile_position=(0, KEYBOARD_HEIGHT)
-        )
+        renderer.set_tile_position(tile_id=0, x=0, y=KEYBOARD_HEIGHT)
 
     def _setup_overlay(self) -> None:
         """Create full keyboard overlay visuals."""
@@ -356,25 +352,24 @@ class HumanPlayer:
             )
 
         # Register draw callback
-        self.env._renderer._renderer.render_2d_callbacks.append(self._draw_overlay)
+        self.env.renderer.add_overlay_callback(self._draw_overlay)
 
     def _setup_events(self) -> None:
         """Register keyboard event handlers."""
-        warp_renderer = self.env._renderer._renderer
+        renderer = self.env.renderer
 
         # Register key press callback
         def on_key_press(symbol, modifiers):
             self._handle_key_press(symbol)
             return None
 
-        warp_renderer.register_key_press_callback(on_key_press)
+        renderer.register_key_press_callback(on_key_press)
 
-        # Key release via pyglet window
-        window = warp_renderer.window
-
-        @window.event
+        # Register key release callback
         def on_key_release(symbol, modifiers):
             self._handle_key_release(symbol)
+
+        renderer.register_key_release_callback(on_key_release)
 
     def _handle_key_press(self, symbol: int) -> None:
         """Handle key press event."""

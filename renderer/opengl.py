@@ -501,3 +501,61 @@ class OpenGLRenderer:
     def get_instances_for_tile(self, tile_id: int) -> List[int]:
         """Get all instance IDs for a given tile."""
         return self._instance_ids_by_tile.get(tile_id, [])
+
+    # =========================================================================
+    # Window and Viewport Management (Facade methods)
+    # =========================================================================
+
+    def set_window_size(self, width: int, height: int) -> None:
+        """Resize the renderer window."""
+        self._renderer.window.set_size(width, height)
+
+    def set_tile_position(self, tile_id: int, x: int, y: int) -> None:
+        """
+        Set the viewport position for a tile.
+
+        Args:
+            tile_id: Which tile to reposition
+            x: X offset in pixels from left edge
+            y: Y offset in pixels from bottom edge
+        """
+        self._renderer.update_tile(tile_id=tile_id, tile_position=(x, y))
+
+    def add_overlay_callback(self, callback) -> None:
+        """
+        Register a callback for 2D overlay rendering.
+
+        The callback will be called after 3D rendering completes.
+        It should handle its own GL state setup/restore.
+
+        Args:
+            callback: Function with signature () -> None
+        """
+        self._renderer.render_2d_callbacks.append(callback)
+
+    def register_key_press_callback(self, callback) -> None:
+        """
+        Register a callback for key press events.
+
+        Args:
+            callback: Function with signature (symbol, modifiers) -> None
+        """
+        self._renderer.register_key_press_callback(callback)
+
+    def register_key_release_callback(self, callback) -> None:
+        """
+        Register a callback for key release events.
+
+        Args:
+            callback: Function with signature (symbol, modifiers) -> None
+        """
+        window = self._renderer.window
+
+        @window.event
+        def on_key_release(symbol, modifiers):
+            callback(symbol, modifiers)
+
+    @property
+    def window(self):
+        """Access the underlying pyglet window (for advanced use)."""
+        return self._renderer.window

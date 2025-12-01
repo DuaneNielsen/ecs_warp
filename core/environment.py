@@ -344,6 +344,21 @@ class Environment(ABC):
         """Device where simulation runs."""
         return self.world.device
 
+    @property
+    def render_width(self) -> int:
+        """Width of the render viewport in pixels."""
+        return self._renderer.width if self._renderer else 0
+
+    @property
+    def render_height(self) -> int:
+        """Height of the render viewport in pixels."""
+        return self._renderer.height if self._renderer else 0
+
+    @property
+    def renderer(self) -> Optional["OpenGLRenderer"]:
+        """Access the renderer (None if render=False)."""
+        return self._renderer
+
     @abstractmethod
     def reset(self, world_mask: Optional[wp.array] = None) -> Observation:
         """
