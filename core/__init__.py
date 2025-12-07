@@ -1,25 +1,44 @@
 """
-ECS Core Framework
+ECS Core Framework - SoA Megakernel Architecture
 
-Generic, reusable components for building GPU-accelerated ECS simulations.
-This module contains NO application-specific code.
+GPU-accelerated ECS using Structure of Arrays (SoA) and fused megakernels.
+
+Key Concepts:
+    - ComponentType: Metadata for GPU arrays
+    - Archetype: Named set of component types
+    - ArchetypeStorage: SoA container for entity data
+    - World: Abstract base for simulations (subclass implements step())
+    - Environment: RL wrapper with reset/step/render
+
+System Pattern:
+    Systems are @wp.func functions inlined into megakernels.
+    See core/system.py for the pattern documentation.
 
 Usage:
-    from core import ComponentType, Archetype, System, World, AssetLibrary
+    from core import ComponentType, Archetype, ArchetypeStorage, World
     from core import Environment, ObservationSpec, Observation
+    from core import AssetLibrary
 
-Key Patterns:
-    - World.step(dt): Execute one physics frame
-    - World.reset(world_mask): Reset entities with per-world mask support
-    - ArchetypeStorage.register_reset(): Register GPU reset kernels
-    - World.add_visual_hook(): Register visual update callbacks
-    - Environment.reset() -> Observation: RL reset with zero-copy DLPack export
-    - Environment.step(actions) -> (Observation, reward, done): RL step
+    # Define components
+    POS_X = ComponentType("pos_x", float)
+    VEL_X = ComponentType("vel_x", float)
+
+    # Define archetype
+    BALL = Archetype("ball", [POS_X, VEL_X, ...])
+
+    # Create world subclass
+    class MySimulation(World):
+        def __init__(self, config):
+            super().__init__(num_worlds=config.num_worlds)
+            self.balls = self.register_archetype(BALL, count=1000)
+
+        def step(self, dt):
+            wp.launch(physics_megakernel, ...)
 """
 
-from .component import ComponentType, ComponentStorage
-from .archetype import Archetype, ArchetypeStorage, ArchetypeRegistry
-from .system import System, SystemGroup
+from .component import ComponentType
+from .archetype import Archetype, ArchetypeStorage
+from .system import system
 from .world import World, VisualUpdateHook
 from .asset import (
     AssetType,
@@ -36,14 +55,11 @@ from .environment import Environment, ObservationSpec, Observation
 __all__ = [
     # Components
     "ComponentType",
-    "ComponentStorage",
     # Archetypes
     "Archetype",
     "ArchetypeStorage",
-    "ArchetypeRegistry",
     # Systems
-    "System",
-    "SystemGroup",
+    "system",
     # World
     "World",
     "VisualUpdateHook",

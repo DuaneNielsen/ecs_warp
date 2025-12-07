@@ -1,61 +1,72 @@
 """
-Generic Archetype System
+Archetype - SoA Container for Entity Components
 
-An archetype defines a unique combination of component types.
-Entities with the same archetype share the same component signature
-and are stored together for efficient GPU processing.
+An Archetype is a named collection of component arrays (Structure of Arrays).
+All arrays share the same length (entity count).
 
-Reset Pattern:
-    ArchetypeStorage supports GPU-side reset for RL-style episode resets.
-    Register a reset kernel with world_id_component to enable automatic
-    mask expansion from per-world to per-entity using actual world assignments.
+Design:
+    - Direct wp.array storage (no wrapper classes)
+    - Dict-like access to component arrays
+    - Reset support with world_id mask expansion
 
-    Example:
-        balls = ArchetypeStorage(BALL_ARCHETYPE, capacity=1000)
-        balls.register_reset(
-            reset_balls_kernel,
-            lambda: [seed, radii, velocities, ...],
-            world_id_component="world_id"  # Use actual world assignments
-        )
+Usage:
+    # Define archetype with component types
+    BALL = Archetype("ball", [
+        ComponentType("pos_x", float),
+        ComponentType("pos_y", float),
+        ComponentType("vel_x", float),
+        ComponentType("vel_y", float),
+        ComponentType("radius", float),
+        ComponentType("world_id", int),
+    ])
 
-        # Later, reset only finished episodes:
-        balls.reset(world_mask)  # Expands mask via world_id component
+    # Create storage
+    balls = ArchetypeStorage(BALL, count=1000)
+
+    # Access arrays directly
+    balls["pos_x"]  # wp.array
+    balls.pos_x     # Also works via attribute access
+
+    # Register reset kernel
+    balls.register_reset(reset_kernel, lambda: [...], world_id_component="world_id")
+    balls.reset(world_mask)
 """
 
-from typing import Dict, List, Tuple, FrozenSet, Iterable, Callable, Any, Optional
 from dataclasses import dataclass
-import numpy as np
+from typing import Dict, List, Tuple, FrozenSet, Iterable, Callable, Any, Optional
 import warp as wp
 
-from .component import ComponentType, ComponentStorage
+from .component import ComponentType
 
 
 class Archetype:
     """
-    Defines a unique set of components that entities can have.
+    Definition of an entity type as a set of components.
 
-    Example:
-        BALL = Archetype("ball", [POSITION_X, POSITION_Y, VELOCITY_X, VELOCITY_Y, RADIUS])
-        HERO = Archetype("hero", [POSITION_X, POSITION_Y, HEALTH, ATTACK, DEFENSE])
+    This is just metadata - actual storage is in ArchetypeStorage.
     """
 
     def __init__(self, name: str, components: Iterable[ComponentType]):
         self.name = name
-        self.components = tuple(components)
-        self._signature: FrozenSet[str] = frozenset(c.name for c in self.components)
+        self.components: Tuple[ComponentType, ...] = tuple(components)
+        self._by_name: Dict[str, ComponentType] = {c.name: c for c in self.components}
+        self._signature: FrozenSet[str] = frozenset(self._by_name.keys())
 
     @property
     def signature(self) -> FrozenSet[str]:
-        """Unique identifier based on component names."""
+        """Set of component names (for querying)."""
         return self._signature
 
-    def has(self, component_name: str) -> bool:
-        """Check if this archetype includes a component."""
-        return component_name in self._signature
-
-    def has_all(self, *component_names: str) -> bool:
+    def has(self, *component_names: str) -> bool:
         """Check if archetype has all specified components."""
         return all(name in self._signature for name in component_names)
+
+    def __getitem__(self, name: str) -> ComponentType:
+        """Get component type by name."""
+        return self._by_name[name]
+
+    def __contains__(self, name: str) -> bool:
+        return name in self._by_name
 
     def __repr__(self) -> str:
         return f"Archetype({self.name}, {list(self._signature)})"
@@ -63,133 +74,132 @@ class Archetype:
 
 class ArchetypeStorage:
     """
-    Storage for a single archetype's entities.
+    SoA storage for entities of a single archetype.
 
-    Wraps ComponentStorage and provides archetype-aware access.
-    Supports GPU-side reset/initialization via registered kernels.
+    Provides:
+        - Direct array access via [] or attribute
+        - Reset with automatic world->entity mask expansion
+        - Count tracking
 
     Example:
-        storage = ArchetypeStorage(BALL_ARCHETYPE, capacity=1000)
-        storage.set_data("position_x", positions)
-        pos_x = storage.get("position_x")
+        balls = ArchetypeStorage(BALL_ARCHETYPE, count=1000)
 
-        # GPU reset support with automatic mask expansion
-        storage.register_reset(
-            reset_kernel,
-            lambda: [seed, transforms, ...],
-            entities_per_world=32  # For mask expansion
-        )
-        storage.initialize()        # Reset all entities
-        storage.reset(world_mask)   # Reset subset (mask auto-expanded)
+        # Access component arrays
+        pos_x = balls["pos_x"]
+        pos_x = balls.pos_x  # Same thing
+
+        # Reset with mask expansion
+        balls.register_reset(kernel, lambda: [...], world_id_component="world_id")
+        balls.reset(done_mask)  # Expands per-world mask to per-entity
     """
 
-    def __init__(self, archetype: Archetype, capacity: int, device: str = "cuda"):
+    def __init__(
+        self,
+        archetype: Archetype,
+        count: int,
+        device: str = "cuda",
+    ):
         self.archetype = archetype
-        self.capacity = capacity
+        self.count = count
         self.device = device
 
-        # Create storage with all archetype components
-        self._storage = ComponentStorage(capacity, device)
-        for component in archetype.components:
-            self._storage.add(component)
+        # Create component arrays
+        self._arrays: Dict[str, wp.array] = {}
+        for comp in archetype.components:
+            self._arrays[comp.name] = comp.create_zeros(count, device)
 
-        # Reset kernel support
-        self._reset_kernel = None
+        # Reset support
+        self._reset_kernel: Optional[Any] = None
         self._reset_inputs_fn: Optional[Callable[[], List[Any]]] = None
         self._world_id_component: Optional[str] = None
+        self._expand_mask_kernel: Optional[Any] = None
 
-        # Cached mask expansion kernel
-        self._expand_mask_kernel = None
-
-    @property
-    def count(self) -> int:
-        return self._storage.count
-
-    @count.setter
-    def count(self, value: int):
-        self._storage.count = value
-
-    def get(self, component_name: str) -> wp.array:
-        """Get GPU array for a component."""
-        return self._storage.get(component_name)
-
-    def has(self, component_name: str) -> bool:
-        """Check if component exists."""
-        return self._storage.has(component_name)
-
-    def set_data(self, component_name: str, data: np.ndarray) -> None:
-        """Set component data from numpy array."""
-        self._storage.set_data(component_name, data)
-
-    def set_count(self, count: int) -> None:
-        """Set entity count."""
-        self._storage.set_count(count)
+    # =========================================================================
+    # Array Access
+    # =========================================================================
 
     def __getitem__(self, name: str) -> wp.array:
-        return self.get(name)
+        """Get component array by name."""
+        if name not in self._arrays:
+            raise KeyError(f"Component '{name}' not in archetype '{self.archetype.name}'")
+        return self._arrays[name]
+
+    def __setitem__(self, name: str, array: wp.array) -> None:
+        """Set component array (must be pre-existing component)."""
+        if name not in self._arrays:
+            raise KeyError(f"Component '{name}' not in archetype '{self.archetype.name}'")
+        self._arrays[name] = array
+
+    def __getattr__(self, name: str) -> wp.array:
+        """Attribute-style access to component arrays."""
+        if name.startswith("_") or name in ("archetype", "count", "device"):
+            raise AttributeError(name)
+        if "_arrays" in self.__dict__ and name in self._arrays:
+            return self._arrays[name]
+        raise AttributeError(f"No component '{name}' in archetype '{self.archetype.name}'")
 
     def __contains__(self, name: str) -> bool:
-        return self.has(name)
+        return name in self._arrays
 
-    def get_arrays(self) -> Dict[str, wp.array]:
-        """Get all component arrays as a dict. Useful for kernel inputs."""
-        return {name: self._storage.get(name) for name in self.archetype._signature}
+    def get(self, name: str) -> wp.array:
+        """Get component array (explicit method)."""
+        return self[name]
+
+    def arrays(self) -> Dict[str, wp.array]:
+        """Get all component arrays as dict."""
+        return dict(self._arrays)
+
+    @property
+    def component_names(self) -> List[str]:
+        """List of component names."""
+        return list(self._arrays.keys())
+
+    # =========================================================================
+    # Reset Support
+    # =========================================================================
 
     def register_reset(
         self,
-        kernel,
+        kernel: Any,
         inputs_fn: Callable[[], List[Any]],
         world_id_component: Optional[str] = None,
     ) -> None:
         """
-        Register a GPU kernel for resetting/initializing entities.
+        Register a GPU kernel for resetting entities.
 
         Args:
-            kernel: Warp kernel with signature (entity_mask, *inputs)
-            inputs_fn: Callable returning list of kernel inputs (excluding mask)
-                       Called at reset time to get current values.
-            world_id_component: Name of the component containing world IDs (e.g., "world_id").
-                               If set, enables automatic mask expansion from per-world
-                               mask to per-entity mask using the actual world assignments.
-                               This supports variable entities per world.
+            kernel: Warp kernel with signature (mask: wp.array(dtype=wp.bool), ...)
+            inputs_fn: Callable returning kernel inputs (excluding mask)
+            world_id_component: If set, enables per-world to per-entity mask expansion
 
-        The kernel's first argument must be mask: wp.array(dtype=wp.bool).
+        The kernel's first argument must be a boolean mask.
         When mask[i] is True, entity i should be reset.
-
-        Example:
-            # Without mask expansion (kernel receives entity mask directly)
-            storage.register_reset(kernel, lambda: [...])
-
-            # With mask expansion via world_id component
-            storage.register_reset(kernel, lambda: [...], world_id_component="world_id")
         """
         self._reset_kernel = kernel
         self._reset_inputs_fn = inputs_fn
         self._world_id_component = world_id_component
 
-    def reset(self, mask: wp.array = None) -> None:
+    def reset(self, world_mask: Optional[wp.array] = None) -> None:
         """
-        Reset entities on GPU.
+        Reset entities using registered kernel.
 
         Args:
-            mask: Boolean array. Interpretation depends on world_id_component:
-                  - If world_id_component is set: per-world mask (auto-expanded)
-                  - Otherwise: per-entity mask (direct)
-                  - If None: resets all entities
+            world_mask: Per-world boolean mask. If world_id_component is set,
+                        this is expanded to per-entity mask. If None, resets all.
         """
         if self._reset_kernel is None:
-            raise RuntimeError(f"No reset kernel registered for archetype '{self.archetype.name}'")
+            raise RuntimeError(f"No reset kernel registered for '{self.archetype.name}'")
 
-        # Determine the entity mask
-        if mask is None:
+        # Determine entity mask
+        if world_mask is None:
             entity_mask = wp.ones(self.count, dtype=wp.bool, device=self.device)
         elif self._world_id_component is not None:
-            # Expand per-world mask to per-entity mask using the world_id component
-            world_ids = self._storage.get(self._world_id_component)
-            entity_mask = self._expand_mask(mask, world_ids)
+            world_ids = self._arrays[self._world_id_component]
+            entity_mask = self._expand_world_mask(world_mask, world_ids)
         else:
-            entity_mask = mask
+            entity_mask = world_mask
 
+        # Launch reset kernel
         inputs = self._reset_inputs_fn()
         wp.launch(
             self._reset_kernel,
@@ -198,11 +208,14 @@ class ArchetypeStorage:
             device=self.device,
         )
 
-    def _expand_mask(self, world_mask: wp.array, world_ids: wp.array) -> wp.array:
-        """Expand a per-world mask to a per-entity mask using world_id component."""
+    def _expand_world_mask(
+        self,
+        world_mask: wp.array,
+        world_ids: wp.array,
+    ) -> wp.array:
+        """Expand per-world mask to per-entity mask via world_id lookup."""
         entity_mask = wp.empty(self.count, dtype=wp.bool, device=self.device)
 
-        # Create and cache the kernel
         if self._expand_mask_kernel is None:
             @wp.kernel
             def expand_mask(
@@ -211,8 +224,7 @@ class ArchetypeStorage:
                 entity_mask: wp.array(dtype=wp.bool),
             ):
                 tid = wp.tid()
-                wid = world_ids[tid]
-                entity_mask[tid] = world_mask[wid]
+                entity_mask[tid] = world_mask[world_ids[tid]]
 
             self._expand_mask_kernel = expand_mask
 
@@ -225,67 +237,5 @@ class ArchetypeStorage:
         return entity_mask
 
     def initialize(self) -> None:
-        """Initialize all entities (reset with all-true mask)."""
-        self.reset(mask=None)
-
-
-class ArchetypeRegistry:
-    """
-    Registry of archetypes and their storage.
-
-    Manages multiple archetypes and provides querying capabilities.
-
-    Example:
-        registry = ArchetypeRegistry()
-        balls = registry.register(BALL_ARCHETYPE, capacity=1000)
-        walls = registry.register(WALL_ARCHETYPE, capacity=100)
-
-        # Query all archetypes with position components
-        movers = registry.query("position_x", "position_y")
-    """
-
-    def __init__(self, device: str = "cuda"):
-        self.device = device
-        self._archetypes: Dict[str, Archetype] = {}
-        self._storage: Dict[str, ArchetypeStorage] = {}
-
-    def register(self, archetype: Archetype, capacity: int) -> ArchetypeStorage:
-        """Register an archetype and allocate storage."""
-        if archetype.name in self._archetypes:
-            return self._storage[archetype.name]
-
-        self._archetypes[archetype.name] = archetype
-        storage = ArchetypeStorage(archetype, capacity, self.device)
-        self._storage[archetype.name] = storage
-        return storage
-
-    def get(self, archetype_name: str) -> ArchetypeStorage:
-        """Get storage by archetype name."""
-        if archetype_name not in self._storage:
-            raise KeyError(f"Archetype '{archetype_name}' not registered")
-        return self._storage[archetype_name]
-
-    def get_archetype(self, archetype_name: str) -> Archetype:
-        """Get archetype definition by name."""
-        return self._archetypes[archetype_name]
-
-    def query(self, *required_components: str) -> List[ArchetypeStorage]:
-        """
-        Find all archetypes that have ALL specified components.
-        Useful for systems that operate on multiple entity types.
-        """
-        results = []
-        for name, archetype in self._archetypes.items():
-            if archetype.has_all(*required_components):
-                results.append(self._storage[name])
-        return results
-
-    def all(self) -> Dict[str, ArchetypeStorage]:
-        """Get all registered storage."""
-        return dict(self._storage)
-
-    def __contains__(self, archetype_name: str) -> bool:
-        return archetype_name in self._archetypes
-
-    def __getitem__(self, archetype_name: str) -> ArchetypeStorage:
-        return self.get(archetype_name)
+        """Reset all entities (convenience wrapper)."""
+        self.reset(world_mask=None)

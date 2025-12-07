@@ -1,130 +1,140 @@
 """
-Generic World Container
+World - Container for ECS Simulation State
 
-A World is the top-level container for an ECS simulation.
-It holds archetypes, shared resources, and coordinates systems.
+A World holds archetypes (entity storage) and shared resources.
+Subclasses implement step() with megakernels.
 
-Key Patterns:
-    - step(dt): Execute one physics frame (all systems)
-    - reset(world_mask): Reset entities based on per-world mask
-    - initialize(): One-time setup after all entities are created
+Design:
+    - Archetypes: Named collections of entity component arrays
+    - Resources: Shared data (world-level, not per-entity)
+    - Reset: Coordinated reset of archetypes and resources
+    - No System management: Megakernels are defined in subclasses
 
-Reset Pattern:
-    Entities can register reset kernels via ArchetypeStorage.register_reset().
-    When World.reset(mask) is called:
-    1. Resource storages with reset kernels are reset first (world-level data)
-    2. Entity archetypes are reset (with mask expansion from world->entity)
-    3. Optional visual update hooks are called (for renderer integration)
+Usage:
+    class BouncingBalls(World):
+        def __init__(self, config):
+            super().__init__(num_worlds=config.num_worlds)
+
+            # Register archetypes
+            self.balls = self.register_archetype(BALL_ARCHETYPE, count=total_balls)
+            self.walls = self.register_archetype(WALL_ARCHETYPE, count=total_walls)
+
+            # Add shared resources
+            self.add_resource("gravity", config.gravity)
+
+            # Register reset kernels
+            self.balls.register_reset(reset_balls_kernel, lambda: [...])
+
+        def step(self, dt: float) -> None:
+            # Launch megakernels
+            wp.launch(physics_megakernel, dim=self.balls.count, inputs=[...])
+            wp.launch(collision_megakernel, dim=self.balls.count, inputs=[...])
 """
 
+from abc import ABC, abstractmethod
 from typing import Dict, List, Any, Optional, Callable
-import numpy as np
 import warp as wp
 
-from .component import ComponentType, ComponentStorage
-from .archetype import Archetype, ArchetypeStorage, ArchetypeRegistry
-from .system import System, SystemGroup
+from .archetype import Archetype, ArchetypeStorage
 
 
-# Type alias for visual update hooks
-VisualUpdateHook = Callable[[wp.array], None]  # Takes world_mask
+# Type alias for visual hooks
+VisualUpdateHook = Callable[[wp.array], None]
 
 
-class World:
+class World(ABC):
     """
-    Top-level container for an ECS simulation.
+    Abstract base class for ECS simulations.
 
-    Holds:
-    - Entity archetypes and their storage
-    - Shared resources (e.g., world-level data, buffers)
-    - System group for execution
-    - Reset infrastructure for RL-style episode resets
+    Manages:
+        - Archetypes (entity storage)
+        - Resources (shared data)
+        - Reset coordination
 
-    Example:
-        world = World(device="cuda", num_worlds=64)
-
-        # Register archetypes
-        world.register_archetype(BALL, capacity=1000)
-        world.register_archetype(WALL, capacity=100)
-
-        # Add shared resources
-        world.add_resource("gravity", wp.array([0, -9.8], dtype=float))
-
-        # Register reset kernels for domain randomization
-        balls = world.get_archetype("ball")
-        balls.register_reset(reset_balls_kernel, lambda: [seed, ...], balls_per_world=32)
-
-        # Add systems
-        world.add_system(PhysicsSystem())
-        world.add_system(CollisionSystem())
-
-        # Game loop with staggered resets
-        while running:
-            world.step(dt)
-            if episode_done:
-                world.reset(done_mask)  # Reset only finished environments
+    Subclasses must implement:
+        - step(dt): Advance simulation by dt seconds
     """
 
-    def __init__(self, device: str = "cuda", num_worlds: int = 1):
+    def __init__(self, num_worlds: int = 1, device: str = "cuda"):
         """
-        Initialize the world.
+        Initialize world.
 
         Args:
+            num_worlds: Number of parallel environments (for vectorized RL)
             device: GPU device ("cuda" or "cpu")
-            num_worlds: Number of parallel environments (for RL). Used for mask expansion.
         """
-        self.device = device
         self.num_worlds = num_worlds
+        self.device = device
 
-        # Entity storage
-        self._archetypes = ArchetypeRegistry(device)
+        # Archetype storage
+        self._archetypes: Dict[str, ArchetypeStorage] = {}
 
-        # Shared resources (world-level data, not per-entity)
+        # Shared resources
         self._resources: Dict[str, Any] = {}
-        self._resource_storage: Dict[str, ComponentStorage] = {}
 
-        # Resource storage reset info: {name: (kernel, inputs_fn)}
+        # Reset hooks for resources
         self._resource_reset_info: Dict[str, tuple] = {}
 
-        # Systems
-        self._systems = SystemGroup()
-
-        # Transform buffer for rendering (optional)
-        self._transforms: Optional[wp.array] = None
-
-        # Visual update hooks (called after reset for renderer integration)
+        # Visual update hooks (called after reset)
         self._visual_hooks: List[VisualUpdateHook] = []
 
-        # Mask expansion kernel (cached after first use)
-        self._expand_mask_kernel = None
+        # Transform buffer for rendering
+        self._transforms: Optional[wp.array] = None
+
+        # Mask expansion kernel (cached)
+        self._expand_mask_kernel: Optional[Any] = None
 
     # =========================================================================
     # Archetype Management
     # =========================================================================
 
-    def register_archetype(self, archetype: Archetype, capacity: int) -> ArchetypeStorage:
-        """Register an entity archetype with given capacity."""
-        return self._archetypes.register(archetype, capacity)
+    def register_archetype(
+        self,
+        archetype: Archetype,
+        count: int,
+    ) -> ArchetypeStorage:
+        """
+        Register an archetype and allocate storage.
+
+        Args:
+            archetype: Archetype definition
+            count: Number of entities
+
+        Returns:
+            ArchetypeStorage for direct array access
+        """
+        if archetype.name in self._archetypes:
+            return self._archetypes[archetype.name]
+
+        storage = ArchetypeStorage(archetype, count, self.device)
+        self._archetypes[archetype.name] = storage
+        return storage
 
     def get_archetype(self, name: str) -> ArchetypeStorage:
-        """Get storage for an archetype by name."""
-        return self._archetypes.get(name)
+        """Get archetype storage by name."""
+        if name not in self._archetypes:
+            raise KeyError(f"Archetype '{name}' not registered")
+        return self._archetypes[name]
 
-    def query(self, *required_components: str) -> List[ArchetypeStorage]:
+    def query(self, *component_names: str) -> List[ArchetypeStorage]:
         """Find all archetypes with specified components."""
-        return self._archetypes.query(*required_components)
+        results = []
+        for storage in self._archetypes.values():
+            if storage.archetype.has(*component_names):
+                results.append(storage)
+        return results
 
     @property
-    def archetypes(self) -> ArchetypeRegistry:
-        """Direct access to archetype registry."""
+    def archetypes(self) -> Dict[str, ArchetypeStorage]:
+        """All registered archetypes."""
         return self._archetypes
 
     # =========================================================================
-    # Resource Management (World-level shared data)
+    # Resource Management
     # =========================================================================
 
     def add_resource(self, name: str, value: Any) -> None:
-        """Add a shared resource (world-level data)."""
+        """Add a shared resource."""
         self._resources[name] = value
 
     def get_resource(self, name: str) -> Any:
@@ -134,155 +144,83 @@ class World:
         return self._resources[name]
 
     def has_resource(self, name: str) -> bool:
-        """Check if a resource exists."""
+        """Check if resource exists."""
         return name in self._resources
-
-    def add_resource_storage(
-        self,
-        name: str,
-        count: int,
-        components: List[ComponentType]
-    ) -> ComponentStorage:
-        """
-        Add a resource storage (like per-world components).
-
-        Example:
-            # Per-world rotation data
-            world.add_resource_storage("world_data", num_worlds, [
-                WORLD_ANGLE, WORLD_COS, WORLD_SIN
-            ])
-        """
-        storage = ComponentStorage(count, self.device)
-        for comp in components:
-            storage.add(comp)
-        storage.set_count(count)
-        self._resource_storage[name] = storage
-        return storage
-
-    def get_resource_storage(self, name: str) -> ComponentStorage:
-        """Get a resource storage."""
-        if name not in self._resource_storage:
-            raise KeyError(f"Resource storage '{name}' not found")
-        return self._resource_storage[name]
 
     def register_resource_reset(
         self,
         name: str,
-        kernel,
+        kernel: Any,
         inputs_fn: Callable[[], List[Any]],
     ) -> None:
         """
-        Register a reset kernel for a resource storage.
+        Register reset kernel for a resource.
 
-        The kernel receives (mask, *inputs) where mask is the per-world mask.
-        Resource resets run BEFORE archetype resets (world data before entities).
-
-        Args:
-            name: Name of the resource storage
-            kernel: Warp kernel with signature (mask, *inputs)
-            inputs_fn: Callable returning list of kernel inputs (excluding mask)
-
-        Example:
-            world.register_resource_reset(
-                "world_data",
-                reset_world_data_kernel,
-                lambda: [seed, tile_width, ..., world_data["world_half_w"], ...]
-            )
+        Resource resets run BEFORE archetype resets.
         """
-        if name not in self._resource_storage:
-            raise KeyError(f"Resource storage '{name}' not registered")
         self._resource_reset_info[name] = (kernel, inputs_fn)
 
     # =========================================================================
-    # System Management
+    # Simulation
     # =========================================================================
 
-    def add_system(self, system: System) -> "World":
-        """Add a system. Returns self for chaining."""
-        self._systems.add(system)
-        system.initialize(self)
-        return self
-
-    def get_system(self, name: str) -> System:
-        """Get a system by name."""
-        return self._systems.get(name)
-
-    @property
-    def systems(self) -> SystemGroup:
-        """Direct access to system group."""
-        return self._systems
-
-    # =========================================================================
-    # Simulation Loop
-    # =========================================================================
-
+    @abstractmethod
     def step(self, dt: float) -> None:
-        """Execute one simulation step (all systems)."""
-        self._systems.run_all(self, dt)
+        """
+        Advance simulation by dt seconds.
+
+        Subclasses implement this with megakernel launches.
+        """
+        pass
+
+    def initialize(self) -> None:
+        """
+        Initialize all entities.
+
+        Called once after setup to run all reset kernels.
+        """
+        self.reset(world_mask=None)
 
     # =========================================================================
-    # Reset (RL Episode Reset)
+    # Reset
     # =========================================================================
 
     def add_visual_hook(self, hook: VisualUpdateHook) -> None:
-        """
-        Register a visual update hook, called after reset.
-
-        Visual hooks update renderer geometry (meshes, VBOs) after physics state
-        changes. They receive the world_mask so they can update only affected visuals.
-
-        Example:
-            def update_wall_meshes(world_mask):
-                for wall in walls:
-                    if mask[wall.world_id]:
-                        renderer.update_shape_vertices(...)
-
-            world.add_visual_hook(update_wall_meshes)
-        """
+        """Register a visual update hook (called after reset)."""
         self._visual_hooks.append(hook)
 
-    def reset(self, world_mask: wp.array = None) -> None:
+    def reset(self, world_mask: Optional[wp.array] = None) -> None:
         """
-        Reset entities in specified worlds (or all if mask is None).
+        Reset entities in specified worlds.
 
         Reset sequence:
-        1. Resource storages are reset first (world-level data like box sizes)
-        2. Archetypes are reset with expanded entity masks
-        3. Visual hooks are called for renderer updates
+            1. Resource resets (world-level data)
+            2. Archetype resets (entities)
+            3. Visual hooks (renderer updates)
 
         Args:
-            world_mask: Boolean array of shape (num_worlds,).
+            world_mask: Boolean mask of shape (num_worlds,).
                         True = reset that world. None = reset all.
-
-        Example:
-            # Reset all worlds
-            world.reset()
-
-            # Reset only finished episodes
-            done = wp.array([True, False, True, False, ...], dtype=wp.bool)
-            world.reset(done)
         """
-        # Default: reset all worlds
         if world_mask is None:
             world_mask = wp.ones(self.num_worlds, dtype=wp.bool, device=self.device)
 
-        # Step 1: Reset resource storages (world-level data)
+        # 1. Reset resources
         for name, (kernel, inputs_fn) in self._resource_reset_info.items():
-            storage = self._resource_storage[name]
             inputs = inputs_fn()
             wp.launch(
                 kernel,
-                dim=storage.count,
+                dim=self.num_worlds,
                 inputs=[world_mask] + inputs,
                 device=self.device,
             )
 
-        # Step 2: Reset archetypes (entities)
-        for name, storage in self._archetypes.all().items():
+        # 2. Reset archetypes
+        for storage in self._archetypes.values():
             if storage._reset_kernel is not None:
                 storage.reset(world_mask)
 
-        # Step 3: Call visual update hooks
+        # 3. Call visual hooks
         for hook in self._visual_hooks:
             hook(world_mask)
 
@@ -292,21 +230,20 @@ class World:
         world_ids: wp.array,
     ) -> wp.array:
         """
-        Expand a per-world mask to a per-entity mask using world IDs.
+        Expand per-world mask to per-entity mask.
 
-        Useful for custom reset logic that needs to convert world_mask to entity_mask.
+        Useful for custom operations that need entity-level masking.
 
         Args:
-            world_mask: Boolean array of shape (num_worlds,)
-            world_ids: Integer array of shape (entity_count,) containing world ID per entity
+            world_mask: Boolean mask of shape (num_worlds,)
+            world_ids: Entity world assignments of shape (entity_count,)
 
         Returns:
-            Boolean array of shape (entity_count,)
+            Boolean mask of shape (entity_count,)
         """
         entity_count = world_ids.shape[0]
         entity_mask = wp.empty(entity_count, dtype=wp.bool, device=self.device)
 
-        # Use cached kernel
         if self._expand_mask_kernel is None:
             @wp.kernel
             def expand_mask(
@@ -315,8 +252,7 @@ class World:
                 entity_mask: wp.array(dtype=wp.bool),
             ):
                 tid = wp.tid()
-                wid = world_ids[tid]
-                entity_mask[tid] = world_mask[wid]
+                entity_mask[tid] = world_mask[world_ids[tid]]
 
             self._expand_mask_kernel = expand_mask
 
@@ -329,17 +265,17 @@ class World:
         return entity_mask
 
     # =========================================================================
-    # Transform Buffer (for rendering)
+    # Rendering Support
     # =========================================================================
 
     def allocate_transforms(self, count: int) -> wp.array:
-        """Allocate a transform buffer for rendering."""
+        """Allocate transform buffer for rendering."""
         self._transforms = wp.zeros(count, dtype=wp.transform, device=self.device)
         return self._transforms
 
     @property
     def transforms(self) -> Optional[wp.array]:
-        """Get the transform buffer."""
+        """Get transform buffer."""
         return self._transforms
 
     # =========================================================================
@@ -347,5 +283,5 @@ class World:
     # =========================================================================
 
     def cleanup(self) -> None:
-        """Cleanup all resources."""
-        self._systems.cleanup_all()
+        """Cleanup resources."""
+        pass

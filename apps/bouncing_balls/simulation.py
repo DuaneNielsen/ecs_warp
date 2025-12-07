@@ -1,616 +1,902 @@
 """
-Bouncing Balls - Simulation
+Bouncing Balls - SoA Megakernel Architecture
 
-Main orchestration using the ECS framework with asset-based rendering.
-Physics operates directly on the shared transforms array.
-All coordinates in physics units - no scale conversion.
+Component arrays (SoA) with @wp.func systems composed into megakernels.
+Two-pass approach: physics pass → hash grid build → collision pass.
 """
 
 from dataclasses import dataclass
-from typing import List, Tuple, Optional, Dict
+from typing import Optional, Dict, List
 import random
 import numpy as np
 import warp as wp
-import warp.render
 
-from core import World, AssetLibrary
+from core import AssetLibrary
 from renderer import OpenGLRenderer, TileConfig
 
-from .components import (
-    VELOCITY_X, VELOCITY_Y, RADIUS,
-    LOCAL_OFFSET_X, LOCAL_OFFSET_Y, EXTENT_W, EXTENT_H,
-    WORLD_ID, COLOR_R, COLOR_G, COLOR_B, INSTANCE_ID,
-    WORLD_HALF_W, WORLD_HALF_H, WORLD_ANGLE, WORLD_ROT_SPEED,
-    WORLD_COS, WORLD_SIN,
-)
-from .archetypes import BALL_ARCHETYPE, WALL_ARCHETYPE
-from .systems import RotationSystem, PhysicsSystem, CollisionSystem
-from .assets import create_ball_assets, create_wall_instance_asset
-from . import kernels
 
+# =============================================================================
+# Configuration
+# =============================================================================
 
 @dataclass
-class SimulationConfig:
-    """Configuration for the bouncing balls simulation."""
+class SimConfig:
+    """Simulation configuration."""
     num_worlds: int = 64
-    grid_cols: int = 8
-    grid_rows: int = 8
+    balls_per_world: int = 32
+
+    # World geometry
+    world_width: float = 200.0
+    world_height: float = 150.0
+
+    # Physics
+    gravity: float = 0.0
+    restitution: float = 0.95
+
+    # Ball properties
+    min_radius: float = 4.0
+    max_radius: float = 10.0
+    max_velocity: float = 150.0
+
+    # Collision
+    spring_k: float = 2000.0
+    damping: float = 0.5
+
+    # Rendering
     screen_width: int = 1920
     screen_height: int = 1080
-    wall_thickness: float = 3.0
-    balls_per_world: int = 32
-    ball_radii: Tuple[float, ...] = (4.0, 6.0, 8.0, 10.0)
-    velocity_range: Tuple[float, float] = (-200.0, 200.0)
-    world_scale_range: Tuple[float, float] = (0.4, 0.9)
-    rotation_speed_range: Tuple[float, float] = (0.3, 1.5)
-    spring_k: float = 800.0
-    damping: float = 0.2
     headless: bool = False
 
 
-class BouncingBallsSimulation:
+# =============================================================================
+# Systems (@wp.func - inlined into megakernels)
+# =============================================================================
+
+@wp.func
+def gravity_system(vel_y: float, gravity: float, dt: float) -> float:
+    """Apply gravity to vertical velocity."""
+    return vel_y + gravity * dt
+
+
+@wp.func
+def integrate_system(
+    pos_x: float, pos_y: float,
+    vel_x: float, vel_y: float,
+    dt: float
+) -> wp.vec2:
+    """Integrate position from velocity."""
+    return wp.vec2(pos_x + vel_x * dt, pos_y + vel_y * dt)
+
+
+@wp.func
+def wall_collision_system(
+    pos_x: float, pos_y: float,
+    vel_x: float, vel_y: float,
+    radius: float,
+    half_w: float, half_h: float,
+    cos_a: float, sin_a: float,
+    restitution: float,
+) -> wp.vec4:
     """
-    Bouncing balls simulation using the ECS framework.
+    Collide with rotating box walls.
+    Returns vec4(pos_x, pos_y, vel_x, vel_y).
+    """
+    # Transform to box-local space
+    local_x = pos_x * cos_a + pos_y * sin_a
+    local_y = -pos_x * sin_a + pos_y * cos_a
+    local_vx = vel_x * cos_a + vel_y * sin_a
+    local_vy = -vel_x * sin_a + vel_y * cos_a
+
+    # Collision in axis-aligned space
+    # Only reverse velocity if moving INTO the wall (prevents corner trapping)
+    if local_x - radius < -half_w:
+        local_x = -half_w + radius
+        if local_vx < 0.0:
+            local_vx = -local_vx * restitution
+    elif local_x + radius > half_w:
+        local_x = half_w - radius
+        if local_vx > 0.0:
+            local_vx = -local_vx * restitution
+
+    if local_y - radius < -half_h:
+        local_y = -half_h + radius
+        if local_vy < 0.0:
+            local_vy = -local_vy * restitution
+    elif local_y + radius > half_h:
+        local_y = half_h - radius
+        if local_vy > 0.0:
+            local_vy = -local_vy * restitution
+
+    # Transform back to world space
+    new_pos_x = local_x * cos_a - local_y * sin_a
+    new_pos_y = local_x * sin_a + local_y * cos_a
+    new_vel_x = local_vx * cos_a - local_vy * sin_a
+    new_vel_y = local_vx * sin_a + local_vy * cos_a
+
+    return wp.vec4(new_pos_x, new_pos_y, new_vel_x, new_vel_y)
+
+
+@wp.func
+def world_rotation_system(
+    angle: float,
+    rot_speed: float,
+    dt: float
+) -> wp.vec3:
+    """Update world rotation. Returns vec3(angle, cos, sin)."""
+    new_angle = angle + rot_speed * dt
+    return wp.vec3(new_angle, wp.cos(new_angle), wp.sin(new_angle))
+
+
+# =============================================================================
+# Megakernel Pass 1: Physics (gravity + integrate + wall collision)
+# =============================================================================
+
+@wp.kernel
+def physics_pass(
+    # Ball components (SoA)
+    ball_pos_x: wp.array(dtype=float),
+    ball_pos_y: wp.array(dtype=float),
+    ball_vel_x: wp.array(dtype=float),
+    ball_vel_y: wp.array(dtype=float),
+    ball_radius: wp.array(dtype=float),
+    ball_world_id: wp.array(dtype=int),
+    # World components (SoA)
+    world_half_w: wp.array(dtype=float),
+    world_half_h: wp.array(dtype=float),
+    world_angle: wp.array(dtype=float),
+    world_rot_speed: wp.array(dtype=float),
+    world_cos: wp.array(dtype=float),
+    world_sin: wp.array(dtype=float),
+    # Constants
+    gravity: float,
+    restitution: float,
+    dt: float,
+    # Flags
+    update_worlds: int,  # Only thread 0 of each world updates rotation
+    balls_per_world: int,
+):
+    """
+    Fused megakernel: world rotation + gravity + integrate + wall collision.
+    All systems inlined via @wp.func.
+    """
+    tid = wp.tid()
+
+    # Load ball components (coalesced)
+    px = ball_pos_x[tid]
+    py = ball_pos_y[tid]
+    vx = ball_vel_x[tid]
+    vy = ball_vel_y[tid]
+    r = ball_radius[tid]
+    wid = ball_world_id[tid]
+
+    # Update world rotation (first ball in each world does this)
+    if update_worlds != 0 and (tid % balls_per_world) == 0:
+        rot = world_rotation_system(world_angle[wid], world_rot_speed[wid], dt)
+        world_angle[wid] = rot[0]
+        world_cos[wid] = rot[1]
+        world_sin[wid] = rot[2]
+
+    # Load world data
+    hw = world_half_w[wid]
+    hh = world_half_h[wid]
+    cos_a = world_cos[wid]
+    sin_a = world_sin[wid]
+
+    # System: gravity
+    vy = gravity_system(vy, gravity, dt)
+
+    # System: integrate
+    new_pos = integrate_system(px, py, vx, vy, dt)
+
+    # System: wall collision
+    result = wall_collision_system(
+        new_pos[0], new_pos[1], vx, vy, r,
+        hw, hh, cos_a, sin_a, restitution
+    )
+
+    # Store ball components (coalesced)
+    ball_pos_x[tid] = result[0]
+    ball_pos_y[tid] = result[1]
+    ball_vel_x[tid] = result[2]
+    ball_vel_y[tid] = result[3]
+
+
+# =============================================================================
+# Megakernel Pass 2: Ball-Ball Collision
+# =============================================================================
+
+@wp.kernel
+def collision_pass(
+    # Ball components (SoA)
+    ball_pos_x: wp.array(dtype=float),
+    ball_pos_y: wp.array(dtype=float),
+    ball_vel_x: wp.array(dtype=float),
+    ball_vel_y: wp.array(dtype=float),
+    ball_radius: wp.array(dtype=float),
+    ball_world_id: wp.array(dtype=int),
+    # Hash grid
+    grid: wp.uint64,
+    positions_3d: wp.array(dtype=wp.vec3),
+    # Constants
+    spring_k: float,
+    damping: float,
+    query_radius: float,
+    dt: float,
+    max_velocity: float,
+):
+    """Ball-ball collision using spatial hash grid."""
+    tid = wp.tid()
+
+    # Load components
+    px = ball_pos_x[tid]
+    py = ball_pos_y[tid]
+    vx = ball_vel_x[tid]
+    vy = ball_vel_y[tid]
+    r1 = ball_radius[tid]
+    wid1 = ball_world_id[tid]
+
+    pos = positions_3d[tid]
+
+    dvx = float(0.0)
+    dvy = float(0.0)
+
+    # Query neighbors
+    query = wp.hash_grid_query(grid, pos, query_radius)
+    index = int(0)
+
+    while wp.hash_grid_query_next(query, index):
+        if index != tid:
+            wid2 = ball_world_id[index]
+            if wid1 == wid2:
+                # Same world - check collision
+                other_pos = positions_3d[index]
+                r2 = ball_radius[index]
+
+                dx = px - other_pos[0]
+                dy = py - other_pos[1]
+                dist_sq = dx * dx + dy * dy
+                min_dist = r1 + r2
+
+                if dist_sq < min_dist * min_dist and dist_sq > 0.0:
+                    dist = wp.sqrt(dist_sq)
+                    overlap = min_dist - dist
+
+                    nx = dx / dist
+                    ny = dy / dist
+
+                    # Spring force
+                    force = spring_k * overlap
+
+                    # Damping
+                    other_vx = ball_vel_x[index]
+                    other_vy = ball_vel_y[index]
+                    rel_vn = (vx - other_vx) * nx + (vy - other_vy) * ny
+
+                    if rel_vn < 0.0:
+                        force = force - damping * rel_vn * spring_k * 0.1
+
+                    dvx = dvx + nx * force * dt * 0.5
+                    dvy = dvy + ny * force * dt * 0.5
+
+    # Store updated velocity with clamping
+    new_vx = vx + dvx
+    new_vy = vy + dvy
+    speed = wp.sqrt(new_vx * new_vx + new_vy * new_vy)
+    if speed > max_velocity:
+        scale = max_velocity / speed
+        new_vx = new_vx * scale
+        new_vy = new_vy * scale
+    ball_vel_x[tid] = new_vx
+    ball_vel_y[tid] = new_vy
+
+
+@wp.kernel
+def pack_positions(
+    ball_pos_x: wp.array(dtype=float),
+    ball_pos_y: wp.array(dtype=float),
+    ball_world_id: wp.array(dtype=int),
+    world_separation: float,
+    positions_3d: wp.array(dtype=wp.vec3),
+):
+    """Pack positions for hash grid (Z separates worlds)."""
+    tid = wp.tid()
+    positions_3d[tid] = wp.vec3(
+        ball_pos_x[tid],
+        ball_pos_y[tid],
+        float(ball_world_id[tid]) * world_separation
+    )
+
+
+# =============================================================================
+# Initialization Kernels
+# =============================================================================
+
+@wp.kernel
+def init_world_components(
+    # World components (SoA)
+    world_half_w: wp.array(dtype=float),
+    world_half_h: wp.array(dtype=float),
+    world_angle: wp.array(dtype=float),
+    world_rot_speed: wp.array(dtype=float),
+    world_cos: wp.array(dtype=float),
+    world_sin: wp.array(dtype=float),
+    # Init params
+    seed: int,
+    base_half_w: float,
+    base_half_h: float,
+    scale_min: float,
+    scale_max: float,
+    rot_speed_min: float,
+    rot_speed_max: float,
+):
+    """Initialize world components."""
+    wid = wp.tid()
+    rng = wp.rand_init(seed, wid)
+
+    scale_range = scale_max - scale_min
+    scale_x = wp.randf(rng) * scale_range + scale_min
+    scale_y = wp.randf(rng) * scale_range + scale_min
+
+    rot_range = rot_speed_max - rot_speed_min
+    rot_speed = wp.randf(rng) * rot_range + rot_speed_min
+    if wp.randf(rng) < 0.5:
+        rot_speed = -rot_speed
+
+    world_half_w[wid] = base_half_w * scale_x
+    world_half_h[wid] = base_half_h * scale_y
+    world_angle[wid] = 0.0
+    world_rot_speed[wid] = rot_speed
+    world_cos[wid] = 1.0
+    world_sin[wid] = 0.0
+
+
+@wp.kernel
+def init_ball_components(
+    # Ball components (SoA)
+    ball_pos_x: wp.array(dtype=float),
+    ball_pos_y: wp.array(dtype=float),
+    ball_vel_x: wp.array(dtype=float),
+    ball_vel_y: wp.array(dtype=float),
+    ball_radius: wp.array(dtype=float),
+    ball_world_id: wp.array(dtype=int),
+    # World components (read-only)
+    world_half_w: wp.array(dtype=float),
+    world_half_h: wp.array(dtype=float),
+    # Init params
+    seed: int,
+    balls_per_world: int,
+    min_radius: float,
+    max_radius: float,
+    max_velocity: float,
+):
+    """Initialize ball components."""
+    tid = wp.tid()
+    wid = tid // balls_per_world
+
+    rng = wp.rand_init(seed, tid)
+
+    # Random radius
+    radius = wp.randf(rng) * (max_radius - min_radius) + min_radius
+
+    # World bounds
+    hw = world_half_w[wid]
+    hh = world_half_h[wid]
+
+    # Random position within bounds
+    margin_w = hw - radius
+    margin_h = hh - radius
+    pos_x = wp.randf(rng) * 2.0 * margin_w - margin_w
+    pos_y = wp.randf(rng) * 2.0 * margin_h - margin_h
+
+    # Random velocity
+    vel_x = (wp.randf(rng) * 2.0 - 1.0) * max_velocity
+    vel_y = (wp.randf(rng) * 2.0 - 1.0) * max_velocity
+
+    # Store components
+    ball_pos_x[tid] = pos_x
+    ball_pos_y[tid] = pos_y
+    ball_vel_x[tid] = vel_x
+    ball_vel_y[tid] = vel_y
+    ball_radius[tid] = radius
+    ball_world_id[tid] = wid
+
+
+@wp.kernel
+def copy_to_transforms(
+    ball_pos_x: wp.array(dtype=float),
+    ball_pos_y: wp.array(dtype=float),
+    transforms: wp.array(dtype=wp.transform),
+):
+    """Copy ball positions to transform array for rendering."""
+    tid = wp.tid()
+    # 2D physics: X->X, Y->Z (Y is up in 3D)
+    transforms[tid] = wp.transform(
+        wp.vec3(ball_pos_x[tid], 0.0, ball_pos_y[tid]),
+        wp.quat(0.0, 0.0, 0.0, 1.0)
+    )
+
+
+@wp.kernel
+def compute_wall_transforms(
+    world_half_w: wp.array(dtype=float),
+    world_half_h: wp.array(dtype=float),
+    world_angle: wp.array(dtype=float),
+    world_cos: wp.array(dtype=float),
+    world_sin: wp.array(dtype=float),
+    wall_thickness: float,
+    wall_transforms: wp.array(dtype=wp.transform),
+):
+    """Compute wall transforms from world rotation. 4 walls per world."""
+    tid = wp.tid()
+    wid = tid // 4
+    wall_idx = tid % 4
+
+    hw = world_half_w[wid]
+    hh = world_half_h[wid]
+    cos_a = world_cos[wid]
+    sin_a = world_sin[wid]
+    angle = world_angle[wid]
+
+    # Compute box dimensions
+    box_w = (hw + wall_thickness) * 2.0
+    box_h = (hh + wall_thickness) * 2.0
+    outer_half_w = box_w / 2.0
+    outer_half_h = box_h / 2.0
+
+    # Local offset based on wall position
+    lx = float(0.0)
+    ly = float(0.0)
+
+    if wall_idx == 0:  # Bottom
+        lx = 0.0
+        ly = -outer_half_h + wall_thickness / 2.0
+    elif wall_idx == 1:  # Top
+        lx = 0.0
+        ly = outer_half_h - wall_thickness / 2.0
+    elif wall_idx == 2:  # Left
+        lx = -outer_half_w + wall_thickness / 2.0
+        ly = 0.0
+    else:  # Right
+        lx = outer_half_w - wall_thickness / 2.0
+        ly = 0.0
+
+    # Rotate local offset by world angle
+    world_x = lx * cos_a - ly * sin_a
+    world_y = lx * sin_a + ly * cos_a
+
+    # Quaternion for Y-axis rotation (negative for visual)
+    qw = wp.cos(-angle / 2.0)
+    qy = wp.sin(-angle / 2.0)
+
+    wall_transforms[tid] = wp.transform(
+        wp.vec3(world_x, 0.0, world_y),
+        wp.quat(0.0, qy, 0.0, qw)
+    )
+
+
+# =============================================================================
+# Simulation Class
+# =============================================================================
+
+class BouncingBalls:
+    """
+    Bouncing balls with SoA component arrays and megakernels.
 
     Architecture:
-    - ECS World: entities with instance_id (index into transforms), velocity, etc.
-    - Assets: sphere/box primitives registered in AssetLibrary
-    - Systems: physics operates directly on shared transforms array
-    - Renderer: draws asset instances at transforms (generic)
-
-    All coordinates are in physics units (derived from tile pixel dimensions).
+    - Components stored as separate arrays (SoA)
+    - Systems as @wp.func (inlined into kernels)
+    - Two-pass step: physics_pass → build_grid → collision_pass
     """
 
-    def __init__(self, config: Optional[SimulationConfig] = None):
-        self.config = config or SimulationConfig()
+    def __init__(self, config: Optional[SimConfig] = None):
+        self.config = config or SimConfig()
+        self.device = "cuda"
 
-        # Core objects
-        self.world: Optional[World] = None
-        self.assets: Optional[AssetLibrary] = None
+        # Counts
+        self.num_worlds = self.config.num_worlds
+        self.balls_per_world = self.config.balls_per_world
+        self.total_balls = self.num_worlds * self.balls_per_world
+
+        # ----- Ball Components (SoA) -----
+        self.ball_pos_x: Optional[wp.array] = None
+        self.ball_pos_y: Optional[wp.array] = None
+        self.ball_vel_x: Optional[wp.array] = None
+        self.ball_vel_y: Optional[wp.array] = None
+        self.ball_radius: Optional[wp.array] = None
+        self.ball_world_id: Optional[wp.array] = None
+
+        # ----- World Components (SoA) -----
+        self.world_half_w: Optional[wp.array] = None
+        self.world_half_h: Optional[wp.array] = None
+        self.world_angle: Optional[wp.array] = None
+        self.world_rot_speed: Optional[wp.array] = None
+        self.world_cos: Optional[wp.array] = None
+        self.world_sin: Optional[wp.array] = None
+
+        # ----- Collision Detection -----
+        self.hash_grid: Optional[wp.HashGrid] = None
+        self.positions_3d: Optional[wp.array] = None
+        self.world_separation = 1000.0
+        self.query_radius = self.config.max_radius * 2.5
+
+        # ----- Rendering -----
+        self.transforms: Optional[wp.array] = None
+        self.wall_transforms: Optional[wp.array] = None
         self.renderer: Optional[OpenGLRenderer] = None
-
-        # Computed values (in physics units, derived from pixel dimensions)
-        self.tile_width = self.config.screen_width // self.config.grid_cols
-        self.tile_height = self.config.screen_height // self.config.grid_rows
-        self.total_balls = self.config.num_worlds * self.config.balls_per_world
-        self.total_walls = self.config.num_worlds * 4
-
-        # Per-world configurations
-        self._world_half_w: List[float] = []
-        self._world_half_h: List[float] = []
-        self._world_rot_speed: List[float] = []
-
-        # Asset IDs (will be set during asset creation)
-        self._ball_assets: Dict[float, int] = {}  # radius -> asset_id
-
-        # Shared transform buffer (used by physics and renderer)
-        self._transforms: Optional[wp.array] = None
-
-        # Wall shape indices for geometry updates (rendered mode only)
-        self._wall_shape_indices: List[int] = []
-
-        # Initial ball positions for setting up transforms
-        self._ball_initial_positions: List[Tuple[float, float]] = []
+        self.assets: Optional[AssetLibrary] = None
+        self._ball_colors: List[tuple] = []
+        self._ball_radii_list: List[float] = []
+        self._wall_thickness: float = 3.0
 
     def initialize(self) -> None:
-        """Initialize the entire simulation."""
-        self._create_assets()
-        self._create_world()
-
-        if self.config.headless:
-            self._init_headless_gpu()
-        else:
-            self._generate_world_configs()
-            self._init_world_data_cpu()
-            self._create_entities()
-            self._create_renderer()
-            self._initialize_transforms()
-
-        self._create_systems()
-
-    def _generate_world_configs(self) -> None:
-        """Generate random configurations for each world."""
+        """Initialize all component arrays and state."""
         cfg = self.config
 
-        for _ in range(cfg.num_worlds):
-            scale_x = random.uniform(*cfg.world_scale_range)
-            scale_y = random.uniform(*cfg.world_scale_range)
+        # Allocate ball components
+        self.ball_pos_x = wp.zeros(self.total_balls, dtype=float, device=self.device)
+        self.ball_pos_y = wp.zeros(self.total_balls, dtype=float, device=self.device)
+        self.ball_vel_x = wp.zeros(self.total_balls, dtype=float, device=self.device)
+        self.ball_vel_y = wp.zeros(self.total_balls, dtype=float, device=self.device)
+        self.ball_radius = wp.zeros(self.total_balls, dtype=float, device=self.device)
+        self.ball_world_id = wp.zeros(self.total_balls, dtype=int, device=self.device)
 
-            box_w = self.tile_width * scale_x
-            box_h = self.tile_height * scale_y
+        # Allocate world components
+        self.world_half_w = wp.zeros(self.num_worlds, dtype=float, device=self.device)
+        self.world_half_h = wp.zeros(self.num_worlds, dtype=float, device=self.device)
+        self.world_angle = wp.zeros(self.num_worlds, dtype=float, device=self.device)
+        self.world_rot_speed = wp.zeros(self.num_worlds, dtype=float, device=self.device)
+        self.world_cos = wp.zeros(self.num_worlds, dtype=float, device=self.device)
+        self.world_sin = wp.zeros(self.num_worlds, dtype=float, device=self.device)
 
-            inner_half_w = (box_w - 2 * cfg.wall_thickness) / 2
-            inner_half_h = (box_h - 2 * cfg.wall_thickness) / 2
-
-            rot_speed = random.uniform(*cfg.rotation_speed_range) * random.choice([-1, 1])
-
-            self._world_half_w.append(inner_half_w)
-            self._world_half_h.append(inner_half_h)
-            self._world_rot_speed.append(rot_speed)
-
-    def _create_assets(self) -> None:
-        """Create reusable assets for balls and walls."""
-        self.assets = AssetLibrary()
-        self._ball_assets = create_ball_assets(self.assets, self.config.ball_radii)
-        # Radii array on GPU (for reset kernel)
-        self._radii_gpu = wp.array(list(self.config.ball_radii), dtype=float, device="cuda")
-
-    def _create_world(self) -> None:
-        """Create the ECS world and register archetypes."""
-        cfg = self.config
-        self.world = World(device="cuda", num_worlds=cfg.num_worlds)
-
-        # Register archetypes
-        self.world.register_archetype(BALL_ARCHETYPE, self.total_balls)
-        self.world.register_archetype(WALL_ARCHETYPE, self.total_walls)
-
-        # Create world-level resource storage
-        self.world.add_resource_storage(
-            "world_data",
-            cfg.num_worlds,
-            [WORLD_HALF_W, WORLD_HALF_H, WORLD_ANGLE, WORLD_ROT_SPEED, WORLD_COS, WORLD_SIN]
+        # Collision detection
+        self.hash_grid = wp.HashGrid(
+            dim_x=128, dim_y=128, dim_z=self.num_worlds,
+            device=self.device
         )
+        self.positions_3d = wp.zeros(self.total_balls, dtype=wp.vec3, device=self.device)
 
-    def _init_world_data_cpu(self) -> None:
-        """Initialize world data from CPU (for rendered mode)."""
-        world_data = self.world.get_resource_storage("world_data")
-        world_data.set_data("world_half_w", np.array(self._world_half_w, dtype=np.float32))
-        world_data.set_data("world_half_h", np.array(self._world_half_h, dtype=np.float32))
-        world_data.set_data("world_angle", np.zeros(self.config.num_worlds, dtype=np.float32))
-        world_data.set_data("world_rot_speed", np.array(self._world_rot_speed, dtype=np.float32))
-        world_data.set_data("world_cos", np.ones(self.config.num_worlds, dtype=np.float32))
-        world_data.set_data("world_sin", np.zeros(self.config.num_worlds, dtype=np.float32))
+        # Transforms for rendering
+        self.transforms = wp.zeros(self.total_balls, dtype=wp.transform, device=self.device)
 
-    def _create_entities(self) -> None:
-        """Create ball and wall entities."""
-        cfg = self.config
-        balls = self.world.get_archetype("ball")
-        walls = self.world.get_archetype("wall")
-
-        # ----- Ball entity data -----
-        # Note: positions live in transforms, not in components
-        np_vel_x = np.zeros(self.total_balls, dtype=np.float32)
-        np_vel_y = np.zeros(self.total_balls, dtype=np.float32)
-        np_radius = np.zeros(self.total_balls, dtype=np.float32)
-        np_world_id = np.zeros(self.total_balls, dtype=np.int32)
-        np_color_r = np.zeros(self.total_balls, dtype=np.float32)
-        np_color_g = np.zeros(self.total_balls, dtype=np.float32)
-        np_color_b = np.zeros(self.total_balls, dtype=np.float32)
-
-        # Store initial positions and ball data for renderer
-        self._ball_data = []
-        self._ball_initial_positions = []
-
-        idx = 0
-        for wid in range(cfg.num_worlds):
-            hw, hh = self._world_half_w[wid], self._world_half_h[wid]
-            for _ in range(cfg.balls_per_world):
-                r = random.choice(cfg.ball_radii)
-                color = (random.uniform(0.3, 1.0), random.uniform(0.3, 1.0), random.uniform(0.3, 1.0))
-
-                # Store initial position (will be written to transforms later)
-                px = random.uniform(-hw + r, hw - r)
-                py = random.uniform(-hh + r, hh - r)
-                self._ball_initial_positions.append((px, py))
-
-                np_vel_x[idx] = random.uniform(*cfg.velocity_range)
-                np_vel_y[idx] = random.uniform(*cfg.velocity_range)
-                np_radius[idx] = r
-                np_world_id[idx] = wid
-                np_color_r[idx] = color[0]
-                np_color_g[idx] = color[1]
-                np_color_b[idx] = color[2]
-
-                self._ball_data.append((wid, r, color))
-                idx += 1
-
-        balls.set_data("velocity_x", np_vel_x)
-        balls.set_data("velocity_y", np_vel_y)
-        balls.set_data("radius", np_radius)
-        balls.set_data("world_id", np_world_id)
-        balls.set_data("color_r", np_color_r)
-        balls.set_data("color_g", np_color_g)
-        balls.set_data("color_b", np_color_b)
-        balls.set_count(self.total_balls)
-
-        # ----- Wall entity data -----
-        np_wall_local_x = np.zeros(self.total_walls, dtype=np.float32)
-        np_wall_local_y = np.zeros(self.total_walls, dtype=np.float32)
-        np_wall_extent_w = np.zeros(self.total_walls, dtype=np.float32)
-        np_wall_extent_h = np.zeros(self.total_walls, dtype=np.float32)
-        np_wall_world_id = np.zeros(self.total_walls, dtype=np.int32)
-
-        # Store for renderer
-        self._wall_data = []
-
-        for wid in range(cfg.num_worlds):
-            hw, hh = self._world_half_w[wid], self._world_half_h[wid]
-            box_w = (hw + cfg.wall_thickness) * 2
-            box_h = (hh + cfg.wall_thickness) * 2
-            outer_half_w = box_w / 2
-            outer_half_h = box_h / 2
-
-            wall_specs = [
-                (0.0, -outer_half_h + cfg.wall_thickness / 2, box_w, cfg.wall_thickness),
-                (0.0, outer_half_h - cfg.wall_thickness / 2, box_w, cfg.wall_thickness),
-                (-outer_half_w + cfg.wall_thickness / 2, 0.0, cfg.wall_thickness, box_h),
-                (outer_half_w - cfg.wall_thickness / 2, 0.0, cfg.wall_thickness, box_h),
-            ]
-
-            for i, (lx, ly, w, h) in enumerate(wall_specs):
-                wall_idx = wid * 4 + i
-                np_wall_local_x[wall_idx] = lx
-                np_wall_local_y[wall_idx] = ly
-                np_wall_extent_w[wall_idx] = w
-                np_wall_extent_h[wall_idx] = h
-                np_wall_world_id[wall_idx] = wid
-
-                # Store extents in physics units
-                self._wall_data.append((wid, (w / 2, 10.0, h / 2)))
-
-        walls.set_data("local_offset_x", np_wall_local_x)
-        walls.set_data("local_offset_y", np_wall_local_y)
-        walls.set_data("extent_w", np_wall_extent_w)
-        walls.set_data("extent_h", np_wall_extent_h)
-        walls.set_data("world_id", np_wall_world_id)
-        walls.set_count(self.total_walls)
-
-    def _create_renderer(self) -> None:
-        """Create the renderer and allocate shared transforms array."""
-        cfg = self.config
-
-        tile_config = TileConfig(
-            num_tiles=cfg.num_worlds,
-            tile_width=self.tile_width,
-            tile_height=self.tile_height,
-            grid_cols=cfg.grid_cols,
-            grid_rows=cfg.grid_rows,
-        )
-
-        self.renderer = OpenGLRenderer(
-            width=cfg.screen_width,
-            height=cfg.screen_height,
-            title=f"ECS Bouncing Balls - {cfg.num_worlds} Worlds, {self.total_balls} Balls",
-            tile_config=tile_config,
-            headless=cfg.headless,
-        )
-
-        # Register assets with renderer
-        for asset in self.assets.all():
-            self.renderer.register_asset(asset, color=(0.5, 0.5, 0.5))
-
-        # Create wall instances (first, so they get lower instance IDs)
-        wall_color = (0.4, 0.4, 0.5)
-        walls = self.world.get_archetype("wall")
-        np_wall_instance_id = np.zeros(self.total_walls, dtype=np.int32)
-        self._wall_instance_ids = []  # Track for shape index lookup after finalize
-
-        for i, (wid, extents) in enumerate(self._wall_data):
-            wall_asset_id = create_wall_instance_asset(self.assets, f"wall_{i}", extents)
-            self.renderer.register_asset(self.assets[wall_asset_id], color=wall_color)
-            instance_ids = self.renderer.create_instances(
-                wall_asset_id, count=1, tile_id=wid, colors=[wall_color]
-            )
-            np_wall_instance_id[i] = instance_ids[0]
-            self._wall_instance_ids.append(instance_ids[0])
-
-        walls.set_data("instance_id", np_wall_instance_id)
-
-        # Create ball instances
-        balls = self.world.get_archetype("ball")
-        np_ball_instance_id = np.zeros(self.total_balls, dtype=np.int32)
-
-        for i, (wid, radius, color) in enumerate(self._ball_data):
-            asset_id = self._ball_assets[radius]
-            instance_ids = self.renderer.create_instances(
-                asset_id, count=1, tile_id=wid, colors=[color]
-            )
-            np_ball_instance_id[i] = instance_ids[0]
-
-        balls.set_data("instance_id", np_ball_instance_id)
-
-        # Finalize renderer setup
-        self.renderer.finalize()
-
-        # Now that shapes are created, get shape indices for wall geometry updates
-        # Instance tuple: (instance_idx, body_idx, shape_idx, transform, scale, color1, color2, visible)
-        self._wall_shape_indices = []
-        for iid in self._wall_instance_ids:
-            shape_name = f"shape_{iid}"
-            shape_idx = self.renderer._renderer._instances[shape_name][2]  # tuple[2] is shape index
-            self._wall_shape_indices.append(shape_idx)
-
-        # Allocate shared transform buffer
-        self._transforms = wp.zeros(
-            self.renderer.instance_count,
-            dtype=wp.transform,
-            device="cuda"
-        )
-
-    def _initialize_transforms(self) -> None:
-        """Set initial ball positions in the transforms array."""
-        balls = self.world.get_archetype("ball")
-
-        # Get instance IDs
-        instance_ids = balls["instance_id"].numpy()
-
-        # Build initial transforms on CPU
-        transforms_np = self._transforms.numpy()
-
-        for i, (px, py) in enumerate(self._ball_initial_positions):
-            iid = instance_ids[i]
-            # Transform format: (px, py, pz, qx, qy, qz, qw)
-            # 2D physics: X maps to X, Y maps to Z (Y is up in 3D)
-            transforms_np[iid] = (px, 0.0, py, 0.0, 0.0, 0.0, 1.0)
-
-        # Copy back to GPU
-        self._transforms = wp.array(transforms_np, dtype=wp.transform, device="cuda")
-
-    def _init_headless_gpu(self) -> None:
-        """GPU-accelerated initialization for headless mode."""
-        cfg = self.config
-
-        # Allocate transforms array (balls + walls)
-        total_instances = self.total_balls + self.total_walls
-        self._transforms = wp.zeros(total_instances, dtype=wp.transform, device="cuda")
-
-        # Get archetype storages
-        balls = self.world.get_archetype("ball")
-        walls = self.world.get_archetype("wall")
-        world_data = self.world.get_resource_storage("world_data")
-
-        # Set entity counts
-        balls.set_count(self.total_balls)
-        walls.set_count(self.total_walls)
-
-        # Random seed (could be configurable)
+        # Initialize on GPU
         seed = random.randint(0, 2**31 - 1)
 
-        # Step 1: Initialize world data on GPU
-        world_mask = wp.ones(cfg.num_worlds, dtype=wp.bool, device="cuda")
+        # Compute base world size from screen
+        grid_cols = int(self.num_worlds ** 0.5)
+        if grid_cols == 0:
+            grid_cols = 1
+        tile_width = cfg.screen_width / grid_cols
+        tile_height = cfg.screen_height / (self.num_worlds / grid_cols)
+        base_half_w = tile_width / 2.0 * 0.9
+        base_half_h = tile_height / 2.0 * 0.9
+
+        # Init worlds
         wp.launch(
-            kernels.reset_world_data,
-            dim=cfg.num_worlds,
+            init_world_components,
+            dim=self.num_worlds,
             inputs=[
-                world_mask,
+                self.world_half_w,
+                self.world_half_h,
+                self.world_angle,
+                self.world_rot_speed,
+                self.world_cos,
+                self.world_sin,
                 seed,
-                float(self.tile_width),
-                float(self.tile_height),
-                cfg.wall_thickness,
-                cfg.world_scale_range[0],
-                cfg.world_scale_range[1],
-                cfg.rotation_speed_range[0],
-                cfg.rotation_speed_range[1],
-                world_data["world_half_w"],
-                world_data["world_half_h"],
-                world_data["world_angle"],
-                world_data["world_rot_speed"],
-                world_data["world_cos"],
-                world_data["world_sin"],
+                base_half_w,
+                base_half_h,
+                0.5, 0.95,  # scale range
+                0.3, 1.2,   # rot speed range
             ],
-            device="cuda",
+            device=self.device,
         )
 
-        # Step 2: Initialize balls on GPU
-        ball_mask = wp.ones(self.total_balls, dtype=wp.bool, device="cuda")
+        # Init balls
         wp.launch(
-            kernels.reset_balls,
+            init_ball_components,
             dim=self.total_balls,
             inputs=[
-                ball_mask,
-                seed + 1,  # Different seed for balls
-                cfg.balls_per_world,
-                len(cfg.ball_radii),
-                self._radii_gpu,
-                cfg.velocity_range[0],
-                cfg.velocity_range[1],
-                world_data["world_half_w"],
-                world_data["world_half_h"],
-                balls["velocity_x"],
-                balls["velocity_y"],
-                balls["radius"],
-                balls["world_id"],
-                balls["instance_id"],
-                self._transforms,
+                self.ball_pos_x,
+                self.ball_pos_y,
+                self.ball_vel_x,
+                self.ball_vel_y,
+                self.ball_radius,
+                self.ball_world_id,
+                self.world_half_w,
+                self.world_half_h,
+                seed + 1,
+                self.balls_per_world,
+                cfg.min_radius,
+                cfg.max_radius,
+                cfg.max_velocity,
             ],
-            device="cuda",
+            device=self.device,
         )
 
-        # Step 3: Initialize walls on GPU
-        wall_mask = wp.ones(self.total_walls, dtype=wp.bool, device="cuda")
+        # Initial transform sync
         wp.launch(
-            kernels.reset_walls,
-            dim=self.total_walls,
-            inputs=[
-                wall_mask,
-                cfg.wall_thickness,
-                world_data["world_half_w"],
-                world_data["world_half_h"],
-                walls["local_offset_x"],
-                walls["local_offset_y"],
-                walls["extent_w"],
-                walls["extent_h"],
-                walls["world_id"],
-                walls["instance_id"],
-                self.total_balls,  # Offset for wall instance IDs
-            ],
-            device="cuda",
+            copy_to_transforms,
+            dim=self.total_balls,
+            inputs=[self.ball_pos_x, self.ball_pos_y, self.transforms],
+            device=self.device,
         )
 
         wp.synchronize()
 
-    def _create_systems(self) -> None:
-        """Create ECS systems with shared transforms."""
+        # Setup rendering if not headless
+        if not cfg.headless:
+            self._setup_renderer()
+
+    def _setup_renderer(self) -> None:
+        """Setup visualization with the OpenGL renderer."""
         cfg = self.config
 
-        self.world.add_system(RotationSystem(
-            transforms=self._transforms,
-        ))
-        self.world.add_system(PhysicsSystem(
-            transforms=self._transforms,
-        ))
-        self.world.add_system(CollisionSystem(
-            transforms=self._transforms,
-            num_balls=self.total_balls,
-            num_worlds=cfg.num_worlds,
-            spring_k=cfg.spring_k,
-            damping=cfg.damping,
-            max_radius=max(cfg.ball_radii),
-        ))
+        # Compute grid layout
+        grid_cols = int(self.num_worlds ** 0.5)
+        if grid_cols == 0:
+            grid_cols = 1
+        grid_rows = (self.num_worlds + grid_cols - 1) // grid_cols
+        tile_width = cfg.screen_width // grid_cols
+        tile_height = cfg.screen_height // grid_rows
 
-        # Register reset handlers using framework patterns
-        self._register_reset_handlers()
-
-    def _register_reset_handlers(self) -> None:
-        """
-        Register reset kernels using the ECS framework patterns.
-
-        This demonstrates the recommended way to set up domain randomization:
-        1. Register resource reset for world-level data (runs first)
-        2. Register archetype resets with entities_per_world (auto mask expansion)
-        3. Register visual hooks for renderer updates (runs last)
-        """
-        cfg = self.config
-        balls = self.world.get_archetype("ball")
-        walls = self.world.get_archetype("wall")
-        world_data = self.world.get_resource_storage("world_data")
-
-        # 1. Resource reset: world-level data (box sizes, rotation speeds)
-        self.world.register_resource_reset(
-            "world_data",
-            kernels.reset_world_data,
-            lambda: [
-                random.randint(0, 2**31 - 1),  # seed
-                float(self.tile_width),
-                float(self.tile_height),
-                cfg.wall_thickness,
-                cfg.world_scale_range[0],
-                cfg.world_scale_range[1],
-                cfg.rotation_speed_range[0],
-                cfg.rotation_speed_range[1],
-                world_data["world_half_w"],
-                world_data["world_half_h"],
-                world_data["world_angle"],
-                world_data["world_rot_speed"],
-                world_data["world_cos"],
-                world_data["world_sin"],
-            ],
+        tile_config = TileConfig(
+            num_tiles=self.num_worlds,
+            tile_width=tile_width,
+            tile_height=tile_height,
+            grid_cols=grid_cols,
+            grid_rows=grid_rows,
         )
 
-        # 2. Archetype reset: walls (auto mask expansion via world_id component)
-        walls.register_reset(
-            kernels.reset_wall_geometry,
-            lambda: [
-                cfg.wall_thickness,
-                world_data["world_half_w"],
-                world_data["world_half_h"],
-                world_data["world_angle"],
-                world_data["world_cos"],
-                world_data["world_sin"],
-                walls["instance_id"],
-                walls["local_offset_x"],
-                walls["local_offset_y"],
-                walls["extent_w"],
-                walls["extent_h"],
-                self._transforms,
-            ],
-            world_id_component="world_id",
+        # Create asset library
+        self.assets = AssetLibrary()
+
+        # Create sphere assets for different radii
+        radius_set = set()
+        ball_radii_np = self.ball_radius.numpy()
+        for r in ball_radii_np:
+            radius_set.add(round(r, 2))
+
+        ball_assets: Dict[float, int] = {}
+        for radius in sorted(radius_set):
+            asset = self.assets.create_sphere(f"ball_r{radius:.2f}", radius=radius)
+            ball_assets[radius] = asset.id
+
+        # Create renderer
+        self.renderer = OpenGLRenderer(
+            width=cfg.screen_width,
+            height=cfg.screen_height,
+            title=f"Bouncing Balls - {self.num_worlds} worlds, {self.total_balls} balls",
+            tile_config=tile_config,
         )
 
-        # 3. Archetype reset: balls (auto mask expansion via world_id component)
-        balls.register_reset(
-            kernels.reset_ball_state,
-            lambda: [
-                random.randint(0, 2**31 - 1),  # seed
-                cfg.balls_per_world,
-                len(cfg.ball_radii),
-                self._radii_gpu,
-                cfg.velocity_range[0],
-                cfg.velocity_range[1],
-                world_data["world_half_w"],
-                world_data["world_half_h"],
-                balls["instance_id"],
-                balls["velocity_x"],
-                balls["velocity_y"],
-                balls["radius"],
-                self._transforms,
-            ],
-            world_id_component="world_id",
-        )
+        # Register ball assets
+        for asset in self.assets.all():
+            self.renderer.register_asset(asset, color=(0.5, 0.5, 0.5))
 
-        # 4. Visual hook: update wall mesh geometry (rendered mode only)
-        if not cfg.headless and self._wall_shape_indices:
-            self.world.add_visual_hook(self._update_wall_geometry)
+        # Get world data for wall creation
+        world_half_w_np = self.world_half_w.numpy()
+        world_half_h_np = self.world_half_h.numpy()
+
+        # Create wall assets and instances (4 walls per world)
+        # Walls come FIRST so they get instance IDs 0 to num_walls-1
+        total_walls = self.num_worlds * 4
+        wall_color = (0.4, 0.4, 0.5)
+
+        for wid in range(self.num_worlds):
+            hw = world_half_w_np[wid]
+            hh = world_half_h_np[wid]
+            box_w = (hw + self._wall_thickness) * 2.0
+            box_h = (hh + self._wall_thickness) * 2.0
+            outer_half_w = box_w / 2.0
+            outer_half_h = box_h / 2.0
+
+            # Wall specs: (extent_w, extent_h) for each wall
+            wall_specs = [
+                (box_w / 2.0, self._wall_thickness / 2.0),  # Bottom
+                (box_w / 2.0, self._wall_thickness / 2.0),  # Top
+                (self._wall_thickness / 2.0, box_h / 2.0),  # Left
+                (self._wall_thickness / 2.0, box_h / 2.0),  # Right
+            ]
+
+            for wall_idx, (ew, eh) in enumerate(wall_specs):
+                wall_name = f"wall_{wid}_{wall_idx}"
+                # Create unique box asset for this wall
+                wall_asset = self.assets.create_box(wall_name, extents=(ew, 10.0, eh))
+                self.renderer.register_asset(wall_asset, color=wall_color)
+                self.renderer.create_instances(
+                    wall_asset.id, count=1, tile_id=wid, colors=[wall_color]
+                )
+
+        # Get ball data from GPU
+        ball_world_ids = self.ball_world_id.numpy()
+
+        # Generate colors and create ball instances
+        for i in range(self.total_balls):
+            radius = round(ball_radii_np[i], 2)
+            world_id = ball_world_ids[i]
+            color = (
+                random.uniform(0.4, 1.0),
+                random.uniform(0.4, 1.0),
+                random.uniform(0.4, 1.0),
+            )
+            self._ball_colors.append(color)
+            self._ball_radii_list.append(radius)
+
+            asset_id = ball_assets[radius]
+            self.renderer.create_instances(
+                asset_id, count=1, tile_id=world_id, colors=[color]
+            )
+
+        # Finalize renderer
+        self.renderer.finalize()
+
+        # Allocate wall transforms (walls first, then balls)
+        self.wall_transforms = wp.zeros(total_walls, dtype=wp.transform, device=self.device)
+
+        # Compute initial wall transforms
+        wp.launch(
+            compute_wall_transforms,
+            dim=total_walls,
+            inputs=[
+                self.world_half_w,
+                self.world_half_h,
+                self.world_angle,
+                self.world_cos,
+                self.world_sin,
+                self._wall_thickness,
+                self.wall_transforms,
+            ],
+            device=self.device,
+        )
 
     def step(self, dt: float) -> None:
-        """Execute one simulation step."""
-        self.world.step(dt)
-
-    def reset(self, world_mask: wp.array = None) -> None:
         """
-        Reset specified worlds (or all if mask is None).
+        Execute one simulation step.
 
-        Uses the framework's reset pattern:
-        1. Resource storages are reset first (world-level data)
-        2. Archetypes are reset with automatic mask expansion
-        3. Visual hooks update renderer geometry
-
-        Args:
-            world_mask: Boolean array of shape (num_worlds,).
-                        True = reset that world. None = reset all.
+        Two kernel launches:
+        1. physics_pass: gravity + integrate + wall collision (fused)
+        2. collision_pass: ball-ball collision (requires hash grid)
         """
-        self.world.reset(world_mask)
-
-    def _update_wall_geometry(self, world_mask: wp.array) -> None:
-        """Update wall mesh vertices for new box sizes (rendered mode only)."""
         cfg = self.config
-        walls = self.world.get_archetype("wall")
 
-        # Get updated data from GPU
-        mask_np = world_mask.numpy()
-        extent_w = walls["extent_w"].numpy()
-        extent_h = walls["extent_h"].numpy()
-        world_ids = walls["world_id"].numpy()
+        # Pass 1: Physics megakernel
+        wp.launch(
+            physics_pass,
+            dim=self.total_balls,
+            inputs=[
+                # Ball components
+                self.ball_pos_x,
+                self.ball_pos_y,
+                self.ball_vel_x,
+                self.ball_vel_y,
+                self.ball_radius,
+                self.ball_world_id,
+                # World components
+                self.world_half_w,
+                self.world_half_h,
+                self.world_angle,
+                self.world_rot_speed,
+                self.world_cos,
+                self.world_sin,
+                # Constants
+                cfg.gravity,
+                cfg.restitution,
+                dt,
+                1,  # update_worlds
+                self.balls_per_world,
+            ],
+            device=self.device,
+        )
 
-        # Update each wall's shape vertices
-        warp_renderer = self.renderer._renderer
-        for wall_idx in range(self.total_walls):
-            wid = world_ids[wall_idx]
-            if not mask_np[wid]:
-                continue
+        # Build hash grid (between passes)
+        wp.launch(
+            pack_positions,
+            dim=self.total_balls,
+            inputs=[
+                self.ball_pos_x,
+                self.ball_pos_y,
+                self.ball_world_id,
+                self.world_separation,
+                self.positions_3d,
+            ],
+            device=self.device,
+        )
+        self.hash_grid.build(self.positions_3d, self.query_radius)
 
-            # Wall extents: extent_w is width, extent_h is depth (in 2D)
-            # In 3D: X = extent_w/2, Y = fixed height (10), Z = extent_h/2
-            half_w = extent_w[wall_idx] / 2.0
-            half_h = 10.0  # Fixed visual height
-            half_d = extent_h[wall_idx] / 2.0
+        # Pass 2: Collision megakernel
+        wp.launch(
+            collision_pass,
+            dim=self.total_balls,
+            inputs=[
+                self.ball_pos_x,
+                self.ball_pos_y,
+                self.ball_vel_x,
+                self.ball_vel_y,
+                self.ball_radius,
+                self.ball_world_id,
+                self.hash_grid.id,
+                self.positions_3d,
+                cfg.spring_k,
+                cfg.damping,
+                self.query_radius,
+                dt,
+                cfg.max_velocity,
+            ],
+            device=self.device,
+        )
 
-            # Use Warp's own box mesh function to get correct vertex order
-            new_verts, _ = warp.render.OpenGLRenderer._create_box_mesh((half_w, half_h, half_d))
-            new_positions = new_verts[:, :3]  # Just positions
-            shape_idx = self._wall_shape_indices[wall_idx]
-            warp_renderer.update_shape_vertices(shape_idx, new_positions)
+    def sync_transforms(self) -> None:
+        """Sync ball and wall positions to transform arrays for rendering."""
+        # Update ball transforms
+        wp.launch(
+            copy_to_transforms,
+            dim=self.total_balls,
+            inputs=[self.ball_pos_x, self.ball_pos_y, self.transforms],
+            device=self.device,
+        )
+
+        # Update wall transforms
+        if self.wall_transforms is not None:
+            total_walls = self.num_worlds * 4
+            wp.launch(
+                compute_wall_transforms,
+                dim=total_walls,
+                inputs=[
+                    self.world_half_w,
+                    self.world_half_h,
+                    self.world_angle,
+                    self.world_cos,
+                    self.world_sin,
+                    self._wall_thickness,
+                    self.wall_transforms,
+                ],
+                device=self.device,
+            )
+
+    def _get_combined_transforms(self) -> wp.array:
+        """Get combined wall + ball transforms for rendering."""
+        if self.wall_transforms is None:
+            return self.transforms
+
+        # Concatenate wall transforms + ball transforms
+        total_walls = self.num_worlds * 4
+        total_instances = total_walls + self.total_balls
+
+        combined = wp.zeros(total_instances, dtype=wp.transform, device=self.device)
+
+        # Copy walls first (they have instance IDs 0 to num_walls-1)
+        wp.copy(combined, self.wall_transforms, count=total_walls)
+
+        # Copy balls after (they have instance IDs num_walls to num_walls+num_balls-1)
+        wp.copy(combined, self.transforms, dest_offset=total_walls, count=self.total_balls)
+
+        return combined
 
     def render(self, time: float) -> None:
-        """Render the current state."""
-        self.renderer.render(time, self._transforms)
+        """Render current state."""
+        if self.renderer is None:
+            return
+
+        self.sync_transforms()
+        combined = self._get_combined_transforms()
+        self.renderer.render(time, combined)
 
     def update(self, dt: float, time: float) -> None:
-        """Combined step + render for accurate frame timing."""
-        if self.config.headless:
-            self.world.step(dt)
+        """Combined step + render."""
+        if self.renderer is None:
+            self.step(dt)
         else:
             self.renderer.begin_frame(time)
-            self.world.step(dt)
-            self.renderer.render_frame(self._transforms)
+            self.step(dt)
+            self.sync_transforms()
+            combined = self._get_combined_transforms()
+            self.renderer.render_frame(combined)
 
     def is_running(self) -> bool:
         """Check if simulation should continue."""
-        if self.config.headless:
-            return True  # Run until frame limit
+        if self.renderer is None:
+            return True
         return self.renderer.is_running()
 
     def cleanup(self) -> None:
         """Cleanup resources."""
-        if self.world:
-            self.world.cleanup()
+        pass

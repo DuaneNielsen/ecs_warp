@@ -1,132 +1,109 @@
 """
-Generic System Framework
+System Pattern for SoA Megakernels
 
-Systems contain the logic that operates on entities.
-This module provides the base class and scheduling infrastructure.
+Systems are @wp.func functions that get inlined into megakernels.
+This module documents the pattern and provides utilities.
+
+Pattern:
+    Systems are NOT abstract classes. Instead:
+    1. Define logic as @wp.func (inlined, no kernel launch overhead)
+    2. Compose multiple @wp.func into @wp.kernel megakernels
+    3. Megakernels operate on SoA component arrays
+
+Example - System Functions:
+    @wp.func
+    def gravity_system(vel_y: float, gravity: float, dt: float) -> float:
+        return vel_y + gravity * dt
+
+    @wp.func
+    def integrate_system(pos: float, vel: float, dt: float) -> float:
+        return pos + vel * dt
+
+    @wp.func
+    def wall_collision_system(
+        pos: float, vel: float, radius: float,
+        min_bound: float, max_bound: float, restitution: float
+    ) -> wp.vec2:
+        if pos - radius < min_bound:
+            pos = min_bound + radius
+            if vel < 0.0:
+                vel = -vel * restitution
+        elif pos + radius > max_bound:
+            pos = max_bound - radius
+            if vel > 0.0:
+                vel = -vel * restitution
+        return wp.vec2(pos, vel)
+
+Example - Megakernel:
+    @wp.kernel
+    def physics_megakernel(
+        # SoA component arrays
+        pos_x: wp.array(dtype=float),
+        pos_y: wp.array(dtype=float),
+        vel_x: wp.array(dtype=float),
+        vel_y: wp.array(dtype=float),
+        radius: wp.array(dtype=float),
+        # Constants
+        gravity: float,
+        restitution: float,
+        bounds_min: float,
+        bounds_max: float,
+        dt: float,
+    ):
+        tid = wp.tid()
+
+        # Load components (coalesced reads)
+        px, py = pos_x[tid], pos_y[tid]
+        vx, vy = vel_x[tid], vel_y[tid]
+        r = radius[tid]
+
+        # Apply systems (inlined)
+        vy = gravity_system(vy, gravity, dt)
+        px = integrate_system(px, vx, dt)
+        py = integrate_system(py, vy, dt)
+
+        result_x = wall_collision_system(px, vx, r, bounds_min, bounds_max, restitution)
+        result_y = wall_collision_system(py, vy, r, bounds_min, bounds_max, restitution)
+
+        # Store components (coalesced writes)
+        pos_x[tid] = result_x[0]
+        vel_x[tid] = result_x[1]
+        pos_y[tid] = result_y[0]
+        vel_y[tid] = result_y[1]
+
+Benefits:
+    - Zero overhead: @wp.func is inlined at compile time
+    - Memory efficiency: Single pass through data, coalesced access
+    - Composable: Mix and match @wp.func in different megakernels
+    - GPU friendly: Fewer kernel launches, better occupancy
+
+Multi-Pass Pattern:
+    Some operations require multiple passes (e.g., collision detection needs
+    spatial data structures). Structure as:
+
+    Pass 1: physics_megakernel (gravity, integration, wall collision)
+    Build:  hash_grid.build(positions)
+    Pass 2: collision_megakernel (ball-ball collision using hash grid)
+
+    Each pass is a single kernel launch with fused @wp.func systems.
 """
 
-from abc import ABC, abstractmethod
-from typing import List, Dict, Any, Optional, Set, TYPE_CHECKING
+# This module is primarily documentation.
+# The actual system implementation is done via @wp.func in application code.
+
 import warp as wp
 
-if TYPE_CHECKING:
-    from .world import World
 
-
-class System(ABC):
+def system(func):
     """
-    Base class for all ECS systems.
+    Decorator to mark a function as a system.
 
-    A system processes entities that have specific components.
-    Subclasses must implement:
-    - components: set of required component names
-    - run(): the system logic
+    This is just @wp.func with documentation intent.
+    Systems are inlined into megakernels.
 
-    Example:
-        class MovementSystem(System):
-            name = "movement"
-            components = {"position_x", "position_y", "velocity_x", "velocity_y"}
-
-            def run(self, world: World, dt: float) -> None:
-                for storage in world.query(*self.components):
-                    wp.launch(self.kernel, dim=storage.count, inputs=[...])
+    Usage:
+        @system
+        def gravity(vel_y: float, g: float, dt: float) -> float:
+            return vel_y + g * dt
     """
-
-    name: str = "unnamed"
-    components: Set[str] = set()  # Required components
-
-    def __init__(self, device: str = "cuda"):
-        self.device = device
-
-    @abstractmethod
-    def run(self, world: "World", dt: float) -> None:
-        """
-        Execute the system.
-
-        Args:
-            world: The World instance containing all entities/components
-            dt: Delta time since last update
-        """
-        pass
-
-    def initialize(self, world: "World") -> None:
-        """
-        Called once when system is added to world.
-        Override to allocate resources, create buffers, etc.
-        """
-        pass
-
-    def cleanup(self) -> None:
-        """
-        Called when system is removed or world is destroyed.
-        Override to free resources.
-        """
-        pass
-
-
-class SystemGroup:
-    """
-    Manages a collection of systems and their execution order.
-
-    Example:
-        group = SystemGroup()
-        group.add(PhysicsSystem())
-        group.add(CollisionSystem())
-        group.add(RenderTransformSystem())
-
-        # In game loop:
-        group.run_all(world, dt)
-    """
-
-    def __init__(self):
-        self._systems: List[System] = []
-        self._by_name: Dict[str, System] = {}
-
-    def add(self, system: System) -> "SystemGroup":
-        """Add a system. Returns self for chaining."""
-        if system.name in self._by_name:
-            raise ValueError(f"System '{system.name}' already registered")
-
-        self._systems.append(system)
-        self._by_name[system.name] = system
-        return self
-
-    def get(self, name: str) -> System:
-        """Get a system by name."""
-        if name not in self._by_name:
-            raise KeyError(f"System '{name}' not found")
-        return self._by_name[name]
-
-    def remove(self, name: str) -> Optional[System]:
-        """Remove a system by name."""
-        if name not in self._by_name:
-            return None
-
-        system = self._by_name.pop(name)
-        self._systems.remove(system)
-        system.cleanup()
-        return system
-
-    def initialize_all(self, world: "World") -> None:
-        """Initialize all systems with the world context."""
-        for system in self._systems:
-            system.initialize(world)
-
-    def run_all(self, world: "World", dt: float) -> None:
-        """Run all systems in order."""
-        for system in self._systems:
-            system.run(world, dt)
-
-    def cleanup_all(self) -> None:
-        """Cleanup all systems."""
-        for system in self._systems:
-            system.cleanup()
-
-    def __len__(self) -> int:
-        return len(self._systems)
-
-    def __iter__(self):
-        return iter(self._systems)
-
-    def __contains__(self, name: str) -> bool:
-        return name in self._by_name
+    return wp.func(func)

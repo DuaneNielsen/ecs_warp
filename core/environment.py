@@ -16,11 +16,11 @@ Example:
         def __init__(self, world, render=False):
             spec = ObservationSpec(
                 components={
-                    "ball_vel_x": ("ball", "velocity_x"),
-                    "ball_vel_y": ("ball", "velocity_y"),
+                    "ball_vel_x": ("ball", "vel_x"),
+                    "ball_vel_y": ("ball", "vel_y"),
                 },
                 resources={
-                    "world_half_w": "world_data.world_half_w",
+                    "gravity": "gravity",
                 }
             )
             super().__init__(world, spec, render=render)
@@ -34,20 +34,10 @@ Example:
             return self._gather_observation(), self._reward(), self._done()
 
         def _setup_renderer(self) -> "OpenGLRenderer":
-            # Create and return renderer with assets
             ...
 
         def _get_transforms(self) -> wp.array:
             return self._transforms
-
-    # Headless mode (default)
-    env = BallsEnv(world, render=False)
-
-    # With rendering window
-    env = BallsEnv(world, render=True)
-    while env.is_running():
-        obs, reward, done = env.step(actions)
-        env.render()
 """
 
 from abc import ABC, abstractmethod
@@ -67,26 +57,24 @@ class ObservationSpec:
     """
     Defines observable state from the world.
 
-    Maps observation names to (archetype, component) or resource paths.
+    Maps observation names to archetype components or resources.
 
     Args:
-        components: Dict mapping obs name -> (archetype_name, component_name)
-        resources: Dict mapping obs name -> "resource_storage.component"
+        components: Dict mapping name -> (archetype_name, component_name)
+        resources: Dict mapping name -> resource_name (must be wp.array)
 
     Example:
         spec = ObservationSpec(
             components={
-                "velocity_x": ("ball", "velocity_x"),
-                "velocity_y": ("ball", "velocity_y"),
-                "radius": ("ball", "radius"),
+                "velocity_x": ("ball", "vel_x"),
+                "velocity_y": ("ball", "vel_y"),
             },
             resources={
-                "world_bounds_w": "world_data.world_half_w",
-                "world_bounds_h": "world_data.world_half_h",
+                "world_bounds": "bounds_array",
             }
         )
     """
-    components: Dict[str, tuple[str, str]] = field(default_factory=dict)
+    components: Dict[str, Tuple[str, str]] = field(default_factory=dict)
     resources: Dict[str, str] = field(default_factory=dict)
 
 
@@ -128,61 +116,25 @@ class Observation:
         return self.arrays.keys()
 
     def to_dlpack(self, name: str) -> Any:
-        """
-        Export single array via DLPack (zero-copy).
-
-        Args:
-            name: Name of the observation array
-
-        Returns:
-            DLPack capsule that can be consumed by other frameworks
-        """
+        """Export single array via DLPack (zero-copy)."""
         return self.arrays[name].__dlpack__()
 
     def to_dlpack_all(self) -> Dict[str, Any]:
-        """
-        Export all arrays as DLPack capsules (zero-copy).
-
-        Returns:
-            Dict mapping names to DLPack capsules
-        """
+        """Export all arrays as DLPack capsules (zero-copy)."""
         return {k: v.__dlpack__() for k, v in self.arrays.items()}
 
     def to_jax(self) -> Dict[str, Any]:
-        """
-        Export all arrays to JAX DeviceArrays (zero-copy).
-
-        Returns:
-            Dict mapping names to JAX arrays
-
-        Raises:
-            ImportError: If JAX is not installed
-        """
+        """Export all arrays to JAX DeviceArrays (zero-copy)."""
         import jax.dlpack
         return {k: jax.dlpack.from_dlpack(v) for k, v in self.arrays.items()}
 
     def to_torch(self) -> Dict[str, Any]:
-        """
-        Export all arrays to PyTorch tensors (zero-copy).
-
-        Returns:
-            Dict mapping names to PyTorch tensors
-
-        Raises:
-            ImportError: If PyTorch is not installed
-        """
+        """Export all arrays to PyTorch tensors (zero-copy)."""
         import torch.utils.dlpack
         return {k: torch.utils.dlpack.from_dlpack(v) for k, v in self.arrays.items()}
 
     def to_numpy(self) -> Dict[str, Any]:
-        """
-        Export all arrays to NumPy (copies from GPU to CPU).
-
-        Note: Unlike to_jax/to_torch, this performs a copy.
-
-        Returns:
-            Dict mapping names to NumPy arrays
-        """
+        """Export all arrays to NumPy (copies from GPU to CPU)."""
         return {k: v.numpy() for k, v in self.arrays.items()}
 
 
@@ -201,43 +153,6 @@ class Environment(ABC):
     For rendering support, subclasses should also implement:
         - _setup_renderer(): Create and configure the renderer
         - _get_transforms(): Return the transforms array for rendering
-
-    The base class provides:
-        - _gather_observation(): Collects arrays per ObservationSpec
-        - _validate_spec(): Ensures all specified components exist
-        - render(): Render current frame (if render=True)
-        - is_running(): Check if render window is still open
-
-    Example:
-        class MyEnv(Environment):
-            def __init__(self, world: World, render: bool = False):
-                spec = ObservationSpec(
-                    components={"pos": ("agent", "position_x")},
-                )
-                super().__init__(world, spec, dt=1/60, render=render)
-
-            def reset(self, world_mask=None) -> Observation:
-                self.world.reset(world_mask)
-                return self._gather_observation()
-
-            def step(self, actions) -> tuple[Observation, wp.array, wp.array]:
-                self._apply_actions(actions)
-                self.world.step(self.dt)
-                obs = self._gather_observation()
-                reward = self._compute_reward()
-                done = self._check_done()
-                return obs, reward, done
-
-            def _setup_renderer(self):
-                # Create renderer, register assets, create instances
-                renderer = OpenGLRenderer(...)
-                renderer.register_asset(...)
-                renderer.create_instances(...)
-                renderer.finalize()
-                return renderer
-
-            def _get_transforms(self) -> wp.array:
-                return self._transforms
     """
 
     def __init__(
@@ -251,10 +166,10 @@ class Environment(ABC):
         Initialize the environment.
 
         Args:
-            world: ECS World instance (must be fully initialized)
+            world: World instance (must be fully initialized)
             observation_spec: Specification of observable state
             dt: Simulation timestep for step()
-            render: If True, create a render window for visualization
+            render: If True, create a render window
         """
         self.world = world
         self.observation_spec = observation_spec
@@ -277,47 +192,32 @@ class Environment(ABC):
                 )
 
     def _validate_spec(self) -> None:
-        """Ensure all specified components and resources exist in world."""
+        """Ensure all specified components and resources exist."""
         # Validate archetype components
         for name, (archetype, component) in self.observation_spec.components.items():
             try:
                 storage = self.world.get_archetype(archetype)
             except KeyError:
                 raise ValueError(
-                    f"Observation '{name}': archetype '{archetype}' not found in world"
+                    f"Observation '{name}': archetype '{archetype}' not found"
                 )
             if component not in storage:
                 raise ValueError(
                     f"Observation '{name}': component '{component}' not in archetype '{archetype}'"
                 )
 
-        # Validate resource storage components
-        for name, path in self.observation_spec.resources.items():
-            if "." not in path:
+        # Validate resources
+        for name, resource_name in self.observation_spec.resources.items():
+            if not self.world.has_resource(resource_name):
                 raise ValueError(
-                    f"Observation '{name}': resource path must be 'storage.component', got '{path}'"
-                )
-            storage_name, comp = path.split(".", 1)
-            try:
-                storage = self.world.get_resource_storage(storage_name)
-            except KeyError:
-                raise ValueError(
-                    f"Observation '{name}': resource storage '{storage_name}' not found"
-                )
-            if comp not in storage:
-                raise ValueError(
-                    f"Observation '{name}': component '{comp}' not in resource storage '{storage_name}'"
+                    f"Observation '{name}': resource '{resource_name}' not found"
                 )
 
     def _gather_observation(self) -> Observation:
         """
         Gather observation arrays from world state.
 
-        Returns zero-copy references to GPU arrays. The arrays are
-        DLPack-compatible for interop with JAX/PyTorch.
-
-        Returns:
-            Observation containing all specified component arrays
+        Returns zero-copy references to GPU arrays.
         """
         arrays: Dict[str, wp.array] = {}
 
@@ -326,11 +226,9 @@ class Environment(ABC):
             storage = self.world.get_archetype(archetype)
             arrays[name] = storage[component]
 
-        # Gather from resource storages
-        for name, path in self.observation_spec.resources.items():
-            storage_name, comp = path.split(".", 1)
-            storage = self.world.get_resource_storage(storage_name)
-            arrays[name] = storage[comp]
+        # Gather from resources (must be wp.array)
+        for name, resource_name in self.observation_spec.resources.items():
+            arrays[name] = self.world.get_resource(resource_name)
 
         return Observation(arrays=arrays)
 
@@ -364,12 +262,8 @@ class Environment(ABC):
         """
         Reset environments and return initial observation.
 
-        This method MUST be implemented. It should:
-        1. Call self.world.reset(world_mask) to reset entity state
-        2. Return observation via self._gather_observation()
-
         Args:
-            world_mask: Boolean array of shape (num_worlds,).
+            world_mask: Boolean mask of shape (num_worlds,).
                         True = reset that world. None = reset all.
 
         Returns:
@@ -381,21 +275,15 @@ class Environment(ABC):
     def step(
         self,
         actions: wp.array,
-    ) -> tuple[Observation, wp.array, wp.array]:
+    ) -> Tuple[Observation, wp.array, wp.array]:
         """
         Step simulation and return (observation, reward, done).
 
-        This method MUST be implemented. It should:
-        1. Apply actions to entities
-        2. Call self.world.step(self.dt)
-        3. Compute reward and termination
-        4. Return observation via self._gather_observation()
-
         Args:
-            actions: Action array from policy, shape depends on action space
+            actions: Action array from policy
 
         Returns:
-            observation: Current observable state (zero-copy GPU arrays)
+            observation: Current observable state
             reward: Per-world reward, shape (num_worlds,)
             done: Per-world termination flags, shape (num_worlds,)
         """
@@ -409,15 +297,7 @@ class Environment(ABC):
         """
         Setup the renderer for visualization.
 
-        Override this method to enable rendering. Should:
-        1. Create an OpenGLRenderer with appropriate settings
-        2. Register assets (spheres, boxes, etc.)
-        3. Create instances for each entity
-        4. Call renderer.finalize()
-        5. Return the renderer
-
-        Returns:
-            Configured OpenGLRenderer, or None if rendering not supported
+        Override to enable rendering.
         """
         return None
 
@@ -425,21 +305,12 @@ class Environment(ABC):
         """
         Get the transforms array for rendering.
 
-        Override this method to return the GPU array containing
-        entity transforms (positions/rotations).
-
-        Returns:
-            wp.array of transforms, or None if not available
+        Override to return entity transforms.
         """
         return None
 
     def render(self) -> None:
-        """
-        Render the current frame.
-
-        Call this after step() to visualize the simulation.
-        Does nothing if render=False.
-        """
+        """Render the current frame."""
         if not self.render_enabled or self._renderer is None:
             return
 
@@ -450,35 +321,20 @@ class Environment(ABC):
                 "returned None. Implement _get_transforms() to enable rendering."
             )
 
-        # Track time for animation
         current_time = time_module.perf_counter()
         self._render_time += current_time - self._last_frame_time
         self._last_frame_time = current_time
 
-        # Render frame
         self._renderer.render(self._render_time, transforms)
 
     def is_running(self) -> bool:
-        """
-        Check if the environment should continue running.
-
-        Returns False if:
-        - Rendering is enabled and the window was closed
-        - Rendering is disabled (always returns True for headless)
-
-        Returns:
-            True if environment should continue, False to stop
-        """
+        """Check if environment should continue running."""
         if not self.render_enabled or self._renderer is None:
             return True
         return self._renderer.is_running()
 
     def close(self) -> None:
-        """
-        Clean up resources.
-
-        Call this when done with the environment.
-        """
+        """Clean up resources."""
         if self.world:
             self.world.cleanup()
         self._renderer = None
