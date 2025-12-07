@@ -1,43 +1,82 @@
 """
 System Pattern for SoA Megakernels
 
-Systems are @wp.func functions that get inlined into megakernels.
-This module documents the pattern and provides utilities.
+Systems are @wp.func that get inlined into @wp.kernel megakernels.
+This enables composition without kernel launch overhead.
 
-Pattern:
-    Systems are NOT abstract classes. Instead:
-    1. Define logic as @wp.func (inlined, no kernel launch overhead)
-    2. Compose multiple @wp.func into @wp.kernel megakernels
-    3. Megakernels operate on SoA component arrays
+================================================================================
+PATTERN OVERVIEW
+================================================================================
 
-Example - System Functions:
-    @wp.func
-    def gravity_system(vel_y: float, gravity: float, dt: float) -> float:
+    ┌─────────────┐     ┌─────────────┐     ┌─────────────┐
+    │  @wp.func   │     │  @wp.func   │     │  @wp.func   │
+    │  gravity()  │     │ integrate() │     │ collision() │
+    └──────┬──────┘     └──────┬──────┘     └──────┬──────┘
+           │                   │                   │
+           └───────────────────┼───────────────────┘
+                               │
+                               ▼
+                    ┌─────────────────────┐
+                    │     @wp.kernel      │
+                    │  physics_megakernel │
+                    │   (composes all)    │
+                    └──────────┬──────────┘
+                               │
+                               ▼
+                    ┌─────────────────────┐
+                    │    World.step()     │
+                    │  self.launch(kernel,│
+                    │    storage.inputs())│
+                    └─────────────────────┘
+
+================================================================================
+STEP 1: Define Systems as @wp.func
+================================================================================
+
+Systems are pure functions that transform component values.
+Use @wp.func so they get inlined (zero overhead).
+
+    from core import system
+
+    @system
+    def gravity(vel_y: float, gravity: float, dt: float) -> float:
+        '''Apply gravity to vertical velocity.'''
         return vel_y + gravity * dt
 
-    @wp.func
-    def integrate_system(pos: float, vel: float, dt: float) -> float:
+    @system
+    def integrate(pos: float, vel: float, dt: float) -> float:
+        '''Euler integration.'''
         return pos + vel * dt
 
-    @wp.func
-    def wall_collision_system(
+    @system
+    def wall_bounce(
         pos: float, vel: float, radius: float,
-        min_bound: float, max_bound: float, restitution: float
+        bound_min: float, bound_max: float, restitution: float
     ) -> wp.vec2:
-        if pos - radius < min_bound:
-            pos = min_bound + radius
+        '''Bounce off walls. Returns (new_pos, new_vel).'''
+        if pos - radius < bound_min:
+            pos = bound_min + radius
             if vel < 0.0:
                 vel = -vel * restitution
-        elif pos + radius > max_bound:
-            pos = max_bound - radius
+        elif pos + radius > bound_max:
+            pos = bound_max - radius
             if vel > 0.0:
                 vel = -vel * restitution
         return wp.vec2(pos, vel)
 
-Example - Megakernel:
+================================================================================
+STEP 2: Compose Systems into Megakernels
+================================================================================
+
+A megakernel is a @wp.kernel that:
+  - Takes SoA component arrays as inputs
+  - Loads components (coalesced reads)
+  - Calls @wp.func systems (inlined)
+  - Stores results (coalesced writes)
+
     @wp.kernel
     def physics_megakernel(
-        # SoA component arrays
+        # SoA arrays from ArchetypeStorage
         pos_x: wp.array(dtype=float),
         pos_y: wp.array(dtype=float),
         vel_x: wp.array(dtype=float),
@@ -46,64 +85,117 @@ Example - Megakernel:
         # Constants
         gravity: float,
         restitution: float,
-        bounds_min: float,
-        bounds_max: float,
+        bound_min: float,
+        bound_max: float,
         dt: float,
     ):
         tid = wp.tid()
 
-        # Load components (coalesced reads)
+        # Load from SoA (coalesced)
         px, py = pos_x[tid], pos_y[tid]
         vx, vy = vel_x[tid], vel_y[tid]
         r = radius[tid]
 
-        # Apply systems (inlined)
-        vy = gravity_system(vy, gravity, dt)
-        px = integrate_system(px, vx, dt)
-        py = integrate_system(py, vy, dt)
+        # Compose systems (all inlined)
+        vy = gravity(vy, gravity, dt)
+        px = integrate(px, vx, dt)
+        py = integrate(py, vy, dt)
 
-        result_x = wall_collision_system(px, vx, r, bounds_min, bounds_max, restitution)
-        result_y = wall_collision_system(py, vy, r, bounds_min, bounds_max, restitution)
+        result_x = wall_bounce(px, vx, r, bound_min, bound_max, restitution)
+        result_y = wall_bounce(py, vy, r, bound_min, bound_max, restitution)
 
-        # Store components (coalesced writes)
+        # Store to SoA (coalesced)
         pos_x[tid] = result_x[0]
         vel_x[tid] = result_x[1]
         pos_y[tid] = result_y[0]
         vel_y[tid] = result_y[1]
 
-Benefits:
-    - Zero overhead: @wp.func is inlined at compile time
-    - Memory efficiency: Single pass through data, coalesced access
-    - Composable: Mix and match @wp.func in different megakernels
-    - GPU friendly: Fewer kernel launches, better occupancy
+================================================================================
+STEP 3: Launch from World.step()
+================================================================================
 
-Multi-Pass Pattern:
-    Some operations require multiple passes (e.g., collision detection needs
-    spatial data structures). Structure as:
+World subclasses implement step() to launch megakernels.
+Use self.launch() helper and storage.inputs() for clean code.
 
-    Pass 1: physics_megakernel (gravity, integration, wall collision)
-    Build:  hash_grid.build(positions)
-    Pass 2: collision_megakernel (ball-ball collision using hash grid)
+    class BouncingBalls(World):
+        def __init__(self, config):
+            super().__init__(num_worlds=config.num_worlds)
 
-    Each pass is a single kernel launch with fused @wp.func systems.
+            # Register archetype (creates SoA storage)
+            self.balls = self.register_archetype(BALL_ARCHETYPE, count=total)
+
+        def step(self, dt: float) -> None:
+            # Launch megakernel using World.launch() helper
+            # storage.inputs() returns arrays in order for kernel
+            self.launch(
+                physics_megakernel,
+                dim=self.balls.count,
+                inputs=[
+                    *self.balls.inputs("pos_x", "pos_y", "vel_x", "vel_y", "radius"),
+                    self.config.gravity,
+                    self.config.restitution,
+                    self.config.bound_min,
+                    self.config.bound_max,
+                    dt,
+                ],
+            )
+
+================================================================================
+MULTI-PASS PATTERN
+================================================================================
+
+Some operations need multiple passes (e.g., collision needs spatial hash).
+
+    def step(self, dt: float) -> None:
+        # Pass 1: Physics (no dependencies)
+        self.launch(physics_megakernel, self.balls.count, [
+            *self.balls.inputs("pos_x", "pos_y", "vel_x", "vel_y"),
+            self.config.gravity, dt,
+        ])
+
+        # Build spatial structure between passes
+        self.hash_grid.build(self.positions_3d, self.query_radius)
+
+        # Pass 2: Collision (needs hash grid)
+        self.launch(collision_megakernel, self.balls.count, [
+            *self.balls.inputs("pos_x", "pos_y", "vel_x", "vel_y", "radius"),
+            self.hash_grid.id, self.config.spring_k, dt,
+        ])
+
+================================================================================
+WHY THIS PATTERN?
+================================================================================
+
+1. ZERO OVERHEAD: @wp.func is inlined at compile time
+2. MEMORY EFFICIENT: Single pass through data, coalesced access
+3. COMPOSABLE: Mix systems freely in different megakernels
+4. GPU FRIENDLY: Fewer kernel launches, better occupancy
+5. READABLE: Systems are small, testable functions
+
+================================================================================
 """
-
-# This module is primarily documentation.
-# The actual system implementation is done via @wp.func in application code.
 
 import warp as wp
 
 
 def system(func):
     """
-    Decorator to mark a function as a system.
+    Decorator for ECS system functions.
 
-    This is just @wp.func with documentation intent.
-    Systems are inlined into megakernels.
+    Systems are @wp.func that get inlined into megakernels.
+    This decorator is equivalent to @wp.func but documents intent.
 
     Usage:
         @system
         def gravity(vel_y: float, g: float, dt: float) -> float:
             return vel_y + g * dt
+
+        # Then compose in a megakernel:
+        @wp.kernel
+        def physics(vel_y: wp.array(dtype=float), ...):
+            tid = wp.tid()
+            vy = vel_y[tid]
+            vy = gravity(vy, g, dt)  # Inlined!
+            vel_y[tid] = vy
     """
     return wp.func(func)

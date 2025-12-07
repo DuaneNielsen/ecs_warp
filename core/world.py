@@ -10,6 +10,19 @@ Design:
     - Reset: Coordinated reset of archetypes and resources
     - No System management: Megakernels are defined in subclasses
 
+Vectorized Environments:
+    World supports multiple parallel environments ("worlds") sharing a single
+    mega-state. Each entity has a world_id component indicating which world
+    it belongs to. This enables:
+
+    - Efficient batched simulation on GPU
+    - Independent reset of worlds via mask expansion
+    - Auto-reset integration with Environment class
+
+    When a world terminates (done=True), only that world's entities are reset
+    while others continue. The Environment class handles capturing terminal
+    observations before reset to preserve S A S' triples for RL training.
+
 Usage:
     class BouncingBalls(World):
         def __init__(self, config):
@@ -22,8 +35,12 @@ Usage:
             # Add shared resources
             self.add_resource("gravity", config.gravity)
 
-            # Register reset kernels
-            self.balls.register_reset(reset_balls_kernel, lambda: [...])
+            # Register reset kernels (world_id enables per-world reset)
+            self.balls.register_reset(
+                reset_balls_kernel,
+                lambda: [...],
+                world_id_component="world_id"
+            )
 
         def step(self, dt: float) -> None:
             # Launch megakernels
@@ -170,8 +187,39 @@ class World(ABC):
         Advance simulation by dt seconds.
 
         Subclasses implement this with megakernel launches.
+
+        Example:
+            def step(self, dt: float) -> None:
+                self.launch(physics_kernel, self.balls.count, [
+                    *self.balls.inputs("pos_x", "pos_y", "vel_x", "vel_y"),
+                    self.config.gravity, dt,
+                ])
         """
         pass
+
+    def launch(
+        self,
+        kernel,
+        dim: int,
+        inputs: List[Any],
+    ) -> None:
+        """
+        Launch a kernel (convenience wrapper).
+
+        Saves typing device=self.device on every launch.
+
+        Args:
+            kernel: Warp kernel to launch
+            dim: Number of threads
+            inputs: Kernel inputs (use storage.inputs() for arrays)
+
+        Example:
+            self.launch(physics_kernel, self.balls.count, [
+                *self.balls.inputs("pos_x", "pos_y", "vel_x", "vel_y"),
+                gravity, dt,
+            ])
+        """
+        wp.launch(kernel, dim=dim, inputs=inputs, device=self.device)
 
     def initialize(self) -> None:
         """
@@ -193,6 +241,10 @@ class World(ABC):
         """
         Reset entities in specified worlds.
 
+        In vectorized environments, this is called by Environment._auto_reset_step()
+        with the done mask to reset only the worlds that terminated. This enables
+        continuous operation where worlds reset independently.
+
         Reset sequence:
             1. Resource resets (world-level data)
             2. Archetype resets (entities)
@@ -201,6 +253,14 @@ class World(ABC):
         Args:
             world_mask: Boolean mask of shape (num_worlds,).
                         True = reset that world. None = reset all.
+
+        Auto-Reset Integration:
+            The Environment class handles auto-reset by:
+            1. Capturing terminal observations (S') before calling reset
+            2. Calling reset(done_mask) to reset only done worlds
+            3. Gathering new observations (initial state for reset worlds)
+
+            This preserves S A S' triples for RL training.
         """
         if world_mask is None:
             world_mask = wp.ones(self.num_worlds, dtype=wp.bool, device=self.device)

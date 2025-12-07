@@ -50,7 +50,7 @@ from .asset import (
     MeshAsset,
     AssetLibrary,
 )
-from .environment import Environment, ObservationSpec, Observation
+from .environment import Environment, ObservationSpec, Observation, StepResult
 
 __all__ = [
     # Components
@@ -67,6 +67,7 @@ __all__ = [
     "Environment",
     "ObservationSpec",
     "Observation",
+    "StepResult",
     # Assets
     "AssetType",
     "Asset",

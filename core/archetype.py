@@ -149,6 +149,18 @@ class ArchetypeStorage:
         """Get all component arrays as dict."""
         return dict(self._arrays)
 
+    def inputs(self, *names: str) -> List[wp.array]:
+        """
+        Get arrays in order for kernel inputs.
+
+        Usage:
+            wp.launch(kernel, dim=balls.count, inputs=[
+                *balls.inputs("pos_x", "pos_y", "vel_x", "vel_y"),
+                gravity, dt,
+            ])
+        """
+        return [self._arrays[name] for name in names]
+
     @property
     def component_names(self) -> List[str]:
         """List of component names."""
