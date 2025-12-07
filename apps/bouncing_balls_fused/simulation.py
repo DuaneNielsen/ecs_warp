@@ -88,19 +88,24 @@ def wall_collision_system(
     local_vy = -vel_x * sin_a + vel_y * cos_a
 
     # Collision in axis-aligned space
+    # Only reverse velocity if moving INTO the wall (prevents corner trapping)
     if local_x - radius < -half_w:
         local_x = -half_w + radius
-        local_vx = -local_vx * restitution
+        if local_vx < 0.0:
+            local_vx = -local_vx * restitution
     elif local_x + radius > half_w:
         local_x = half_w - radius
-        local_vx = -local_vx * restitution
+        if local_vx > 0.0:
+            local_vx = -local_vx * restitution
 
     if local_y - radius < -half_h:
         local_y = -half_h + radius
-        local_vy = -local_vy * restitution
+        if local_vy < 0.0:
+            local_vy = -local_vy * restitution
     elif local_y + radius > half_h:
         local_y = half_h - radius
-        local_vy = -local_vy * restitution
+        if local_vy > 0.0:
+            local_vy = -local_vy * restitution
 
     # Transform back to world space
     new_pos_x = local_x * cos_a - local_y * sin_a
@@ -217,6 +222,7 @@ def collision_pass(
     damping: float,
     query_radius: float,
     dt: float,
+    max_velocity: float,
 ):
     """Ball-ball collision using spatial hash grid."""
     tid = wp.tid()
@@ -272,9 +278,16 @@ def collision_pass(
                     dvx = dvx + nx * force * dt * 0.5
                     dvy = dvy + ny * force * dt * 0.5
 
-    # Store updated velocity
-    ball_vel_x[tid] = vx + dvx
-    ball_vel_y[tid] = vy + dvy
+    # Store updated velocity with clamping
+    new_vx = vx + dvx
+    new_vy = vy + dvy
+    speed = wp.sqrt(new_vx * new_vx + new_vy * new_vy)
+    if speed > max_velocity:
+        scale = max_velocity / speed
+        new_vx = new_vx * scale
+        new_vy = new_vy * scale
+    ball_vel_x[tid] = new_vx
+    ball_vel_y[tid] = new_vy
 
 
 @wp.kernel
@@ -806,6 +819,7 @@ class FusedBouncingBalls:
                 cfg.damping,
                 self.query_radius,
                 dt,
+                cfg.max_velocity,
             ],
             device=self.device,
         )
