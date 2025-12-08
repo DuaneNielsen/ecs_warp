@@ -23,7 +23,8 @@ import numpy as np
 import warp as wp
 from pyglet.window import key
 
-from .environment import PongEnvironment, PongConfig
+from .environment import PongEnvironment
+from .simulation import PongConfig
 from core.human_player import HumanPlayer, KeyBinding
 
 
@@ -169,12 +170,11 @@ def main():
 
         actions_gpu = wp.array(actions, device="cuda")
 
-        obs, reward, done = env.step(actions_gpu)
+        result = env.step(actions_gpu)
         env.render()
 
-        # Reset finished worlds
-        if done.numpy().any():
-            env.reset(done)
+        # Auto-reset is handled internally by _auto_reset_step()
+        # No need to manually call env.reset(done) anymore
 
         frame += 1
         time.sleep(1/60)  # Cap at 60 FPS
