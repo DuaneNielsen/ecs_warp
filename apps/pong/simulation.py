@@ -7,6 +7,11 @@ Demonstrates the core ECS pattern for game simulation:
 - World manages archetypes and provides launch() helper
 - Systems as @wp.func composed into megakernels
 - Reset kernels with world_id mask expansion
+
+Coordinate System:
+    Physics uses normalized coordinates [-1, 1] for optimal FP precision.
+    Rendering uses tile-based coordinates (pixels).
+    CoordinateMapper transforms between the two spaces.
 """
 
 from dataclasses import dataclass
@@ -15,7 +20,7 @@ import random
 import numpy as np
 import warp as wp
 
-from core import World, Archetype, ComponentType, AssetLibrary
+from core import World, Archetype, ComponentType, AssetLibrary, CoordinateSpace, CoordinateMapper
 from renderer import OpenGLRenderer, TileConfig
 
 
@@ -25,31 +30,38 @@ from renderer import OpenGLRenderer, TileConfig
 
 @dataclass
 class PongConfig:
-    """Configuration for Pong simulation."""
+    """
+    Configuration for Pong simulation.
+
+    Physics parameters use normalized coordinates [-1, 1].
+    This provides optimal FP precision for simulation.
+    Rendering coordinates are derived from tile dimensions.
+    """
     num_worlds: int = 64
     balls_per_world: int = 1
     paddles_per_world: int = 2
 
-    # Arena dimensions
-    arena_half_w: float = 200.0
-    arena_half_h: float = 150.0
+    # Arena dimensions (normalized, typically [-1, 1] x [-aspect, aspect])
+    # Aspect ratio matches typical screen (4:3)
+    arena_half_w: float = 1.0  # X in [-1, 1]
+    arena_half_h: float = 0.75  # Y in [-0.75, 0.75] (4:3 aspect)
 
-    # Paddle settings
-    paddle_x: float = 180.0  # Distance from center
-    paddle_width: float = 10.0
-    paddle_half_height: float = 30.0
-    paddle_speed: float = 200.0
+    # Paddle settings (normalized)
+    paddle_x: float = 0.9  # Distance from center (was 180/200)
+    paddle_width: float = 0.05  # (was 10/200)
+    paddle_half_height: float = 0.15  # (was 30/200)
+    paddle_speed: float = 1.0  # units per second (was 200/200)
 
-    # Ball settings
-    ball_radius: float = 8.0
-    ball_speed_min: float = 150.0
-    ball_speed_max: float = 250.0
+    # Ball settings (normalized)
+    ball_radius: float = 0.04  # (was 8/200)
+    ball_speed_min: float = 0.75  # (was 150/200)
+    ball_speed_max: float = 1.25  # (was 250/200)
 
     # Game settings
     win_score: int = 5
     dt: float = 1.0 / 60.0
 
-    # Rendering settings
+    # Rendering settings (pixels)
     screen_width: int = 1920
     screen_height: int = 1080
     grid_cols: int = 8
@@ -158,12 +170,10 @@ def ball_physics_kernel(
     ball_world_id: wp.array(dtype=int),
     # Arena components (per-world)
     arena_half_h: wp.array(dtype=float),
-    # Transform output
-    transforms: wp.array(dtype=wp.transform),
     # Constants
     dt: float,
 ):
-    """Move balls and bounce off top/bottom walls."""
+    """Move balls and bounce off top/bottom walls (physics space only)."""
     tid = wp.tid()
 
     # Skip inactive balls
@@ -186,15 +196,10 @@ def ball_physics_kernel(
     # Wall bounce
     bounce = ball_wall_bounce_system(new_pos[1], vy, r, hh)
 
-    # Store
+    # Store physics state (no transform - done separately)
     ball_pos_x[tid] = new_pos[0]
     ball_pos_y[tid] = bounce[0]
     ball_vel_y[tid] = bounce[1]
-
-    transforms[tid] = wp.transform(
-        wp.vec3(new_pos[0], 0.0, bounce[0]),
-        wp.quat(0.0, 0.0, 0.0, 1.0)
-    )
 
 
 # =============================================================================
@@ -207,41 +212,25 @@ def paddle_physics_kernel(
     paddle_pos_y: wp.array(dtype=float),
     paddle_vel: wp.array(dtype=float),
     paddle_half_height: wp.array(dtype=float),
-    paddle_side: wp.array(dtype=int),
     paddle_world_id: wp.array(dtype=int),
     # Arena components (per-world)
     arena_half_h: wp.array(dtype=float),
-    arena_paddle_x: wp.array(dtype=float),
-    # Transform output
-    transforms: wp.array(dtype=wp.transform),
-    transform_offset: int,
     # Constants
     dt: float,
 ):
-    """Move paddles and clamp to bounds."""
+    """Move paddles and clamp to bounds (physics space only)."""
     tid = wp.tid()
     wid = paddle_world_id[tid]
-    side = paddle_side[tid]
 
     # Load components
     py = paddle_pos_y[tid]
     vel = paddle_vel[tid]
     half_h = paddle_half_height[tid]
     arena_hh = arena_half_h[wid]
-    paddle_x_dist = arena_paddle_x[wid]
 
     # Move with clamping
     new_y = paddle_move_system(py, vel, half_h, arena_hh, dt)
     paddle_pos_y[tid] = new_y
-
-    # Compute X position based on side
-    px = -paddle_x_dist if side == 0 else paddle_x_dist
-
-    # Store transform
-    transforms[transform_offset + tid] = wp.transform(
-        wp.vec3(px, 0.0, new_y),
-        wp.quat(0.0, 0.0, 0.0, 1.0)
-    )
 
 
 # =============================================================================
@@ -264,12 +253,10 @@ def ball_paddle_collision_kernel(
     # Arena components (per-world)
     arena_paddle_x: wp.array(dtype=float),
     arena_paddle_width: wp.array(dtype=float),
-    # Transform output
-    transforms: wp.array(dtype=wp.transform),
     # Constants
     paddles_per_world: int,
 ):
-    """Check ball-paddle collisions and bounce."""
+    """Check ball-paddle collisions and bounce (physics space only)."""
     tid = wp.tid()
 
     if ball_active[tid] == 0:
@@ -317,15 +304,11 @@ def ball_paddle_collision_kernel(
                     vx = -speed * wp.cos(angle_factor)
                     vy = speed * wp.sin(angle_factor) + vy * 0.5
 
-    # Store
+    # Store physics state (no transform - done separately)
     ball_pos_x[tid] = bx
     ball_pos_y[tid] = by
     ball_vel_x[tid] = vx
     ball_vel_y[tid] = vy
-    transforms[tid] = wp.transform(
-        wp.vec3(bx, 0.0, by),
-        wp.quat(0.0, 0.0, 0.0, 1.0)
-    )
 
 
 # =============================================================================
@@ -345,10 +328,8 @@ def goal_detection_kernel(
     arena_goal_left: wp.array(dtype=int),
     arena_goal_right: wp.array(dtype=int),
     arena_active_balls: wp.array(dtype=int),
-    # Transform output
-    transforms: wp.array(dtype=wp.transform),
 ):
-    """Detect goals and deactivate balls."""
+    """Detect goals and deactivate balls (physics space only)."""
     tid = wp.tid()
 
     if ball_active[tid] == 0:
@@ -365,22 +346,14 @@ def goal_detection_kernel(
         wp.atomic_sub(arena_active_balls, wid, 1)
         ball_active[tid] = 0
         ball_pos_x[tid] = 0.0
-        ball_pos_y[tid] = -1000.0
-        transforms[tid] = wp.transform(
-            wp.vec3(0.0, -1000.0, 0.0),
-            wp.quat(0.0, 0.0, 0.0, 1.0)
-        )
+        ball_pos_y[tid] = -1000.0  # Off-screen in physics space
     # Ball passed right edge -> left player scored
     elif bx - r > hw:
         wp.atomic_add(arena_goal_left, wid, 1)
         wp.atomic_sub(arena_active_balls, wid, 1)
         ball_active[tid] = 0
         ball_pos_x[tid] = 0.0
-        ball_pos_y[tid] = -1000.0
-        transforms[tid] = wp.transform(
-            wp.vec3(0.0, -1000.0, 0.0),
-            wp.quat(0.0, 0.0, 0.0, 1.0)
-        )
+        ball_pos_y[tid] = -1000.0  # Off-screen in physics space
 
 
 # =============================================================================
@@ -576,8 +549,6 @@ def reset_balls_kernel(
     ball_world_id: wp.array(dtype=int),
     # Arena data (for spawn bounds)
     arena_half_h: wp.array(dtype=float),
-    # Transform output
-    transforms: wp.array(dtype=wp.transform),
     # Config values
     seed: int,
     balls_per_world: int,
@@ -585,7 +556,7 @@ def reset_balls_kernel(
     vel_min: float,
     vel_max: float,
 ):
-    """Reset ball positions and velocities."""
+    """Reset ball positions and velocities (physics space only)."""
     tid = wp.tid()
     if not mask[tid]:
         return
@@ -623,7 +594,7 @@ def reset_balls_kernel(
     vx = speed * wp.cos(angle)
     vy = speed * wp.sin(angle)
 
-    # Store
+    # Store physics state (no transform - done separately)
     ball_pos_x[tid] = px
     ball_pos_y[tid] = py
     ball_vel_x[tid] = vx
@@ -631,11 +602,6 @@ def reset_balls_kernel(
     ball_radius[tid] = ball_radius_val
     ball_active[tid] = 1
     ball_world_id[tid] = wid
-
-    transforms[tid] = wp.transform(
-        wp.vec3(px, 0.0, py),
-        wp.quat(0.0, 0.0, 0.0, 1.0)
-    )
 
 
 @wp.kernel
@@ -647,35 +613,23 @@ def reset_paddles_kernel(
     paddle_half_height: wp.array(dtype=float),
     paddle_side: wp.array(dtype=int),
     paddle_world_id: wp.array(dtype=int),
-    # Arena data
-    arena_paddle_x: wp.array(dtype=float),
-    # Transform output
-    transforms: wp.array(dtype=wp.transform),
-    transform_offset: int,
     # Config values
     paddles_per_world: int,
     paddle_half_height_val: float,
 ):
-    """Reset paddle positions."""
+    """Reset paddle positions (physics space only)."""
     tid = wp.tid()
     if not mask[tid]:
         return
 
     wid = tid // paddles_per_world
     side = tid % paddles_per_world
-    px_dist = arena_paddle_x[wid]
-    px = -px_dist if side == 0 else px_dist
 
     paddle_pos_y[tid] = 0.0
     paddle_vel[tid] = 0.0
     paddle_half_height[tid] = paddle_half_height_val
     paddle_side[tid] = side
     paddle_world_id[tid] = wid
-
-    transforms[transform_offset + tid] = wp.transform(
-        wp.vec3(px, 0.0, 0.0),
-        wp.quat(0.0, 0.0, 0.0, 1.0)
-    )
 
 
 # =============================================================================
@@ -719,21 +673,128 @@ def normalize_paddle_obs_kernel(
 
 
 # =============================================================================
-# Rendering Kernels
+# Transform Sync Kernels (Physics -> Render Space)
 # =============================================================================
 
 @wp.kernel
-def set_wall_transforms_kernel(
-    wall_instance_ids: wp.array(dtype=int),
-    wall_z_positions: wp.array(dtype=float),
+def sync_ball_transforms_kernel(
+    # Ball components (SoA)
+    ball_pos_x: wp.array(dtype=float),
+    ball_pos_y: wp.array(dtype=float),
+    ball_active: wp.array(dtype=int),
+    # Transform output
     transforms: wp.array(dtype=wp.transform),
+    # Coordinate mapping parameters
+    phys_x_min: float, phys_x_max: float,
+    phys_y_min: float, phys_y_max: float,
+    render_x_min: float, render_x_max: float,
+    render_y_min: float, render_y_max: float,
+    inactive_y: float,
 ):
-    """Set wall transforms at fixed positions."""
+    """Transform ball positions from physics to render space."""
+    tid = wp.tid()
+
+    # Check active flag
+    if ball_active[tid] == 0:
+        transforms[tid] = wp.transform(
+            wp.vec3(0.0, inactive_y, 0.0),
+            wp.quat(0.0, 0.0, 0.0, 1.0)
+        )
+        return
+
+    px = ball_pos_x[tid]
+    py = ball_pos_y[tid]
+
+    # Normalize to [0, 1] in physics space
+    phys_w = phys_x_max - phys_x_min
+    phys_h = phys_y_max - phys_y_min
+    nx = (px - phys_x_min) / phys_w
+    ny = (py - phys_y_min) / phys_h
+
+    # Map to render space
+    render_w = render_x_max - render_x_min
+    render_h = render_y_max - render_y_min
+    rx = nx * render_w + render_x_min
+    ry = ny * render_h + render_y_min
+
+    # Store as transform (physics X -> 3D X, physics Y -> 3D Z for top-down)
+    transforms[tid] = wp.transform(
+        wp.vec3(rx, 0.0, ry),
+        wp.quat(0.0, 0.0, 0.0, 1.0)
+    )
+
+
+@wp.kernel
+def sync_paddle_transforms_kernel(
+    # Paddle components (SoA)
+    paddle_pos_y: wp.array(dtype=float),
+    paddle_side: wp.array(dtype=int),
+    # Arena components (per-world)
+    paddle_world_id: wp.array(dtype=int),
+    arena_paddle_x: wp.array(dtype=float),
+    # Transform output
+    transforms: wp.array(dtype=wp.transform),
+    transform_offset: int,
+    # Coordinate mapping parameters
+    phys_x_min: float, phys_x_max: float,
+    phys_y_min: float, phys_y_max: float,
+    render_x_min: float, render_x_max: float,
+    render_y_min: float, render_y_max: float,
+):
+    """Transform paddle positions from physics to render space."""
+    tid = wp.tid()
+    wid = paddle_world_id[tid]
+    side = paddle_side[tid]
+
+    # Get paddle X position in physics space
+    px_dist = arena_paddle_x[wid]
+    px = -px_dist if side == 0 else px_dist
+    py = paddle_pos_y[tid]
+
+    # Normalize to [0, 1] in physics space
+    phys_w = phys_x_max - phys_x_min
+    phys_h = phys_y_max - phys_y_min
+    nx = (px - phys_x_min) / phys_w
+    ny = (py - phys_y_min) / phys_h
+
+    # Map to render space
+    render_w = render_x_max - render_x_min
+    render_h = render_y_max - render_y_min
+    rx = nx * render_w + render_x_min
+    ry = ny * render_h + render_y_min
+
+    # Store as transform
+    transforms[transform_offset + tid] = wp.transform(
+        wp.vec3(rx, 0.0, ry),
+        wp.quat(0.0, 0.0, 0.0, 1.0)
+    )
+
+
+@wp.kernel
+def sync_wall_transforms_kernel(
+    wall_instance_ids: wp.array(dtype=int),
+    wall_y_physics: wp.array(dtype=float),  # Y position in physics space
+    transforms: wp.array(dtype=wp.transform),
+    # Coordinate mapping parameters
+    phys_y_min: float, phys_y_max: float,
+    render_y_min: float, render_y_max: float,
+):
+    """Transform wall positions from physics to render space."""
     tid = wp.tid()
     iid = wall_instance_ids[tid]
-    z = wall_z_positions[tid]
+    py = wall_y_physics[tid]
+
+    # Normalize Y to [0, 1] in physics space
+    phys_h = phys_y_max - phys_y_min
+    ny = (py - phys_y_min) / phys_h
+
+    # Map to render space
+    render_h = render_y_max - render_y_min
+    ry = ny * render_h + render_y_min
+
+    # X stays at 0 (walls span full width)
     transforms[iid] = wp.transform(
-        wp.vec3(0.0, 0.0, z),
+        wp.vec3(0.0, 0.0, ry),
         wp.quat(0.0, 0.0, 0.0, 1.0)
     )
 
@@ -752,6 +813,11 @@ class PongWorld(World):
     - Uses self.launch() helper for kernel launches
     - Uses storage.inputs() for clean kernel arguments
     - Registers reset kernels with world_id mask expansion
+
+    Coordinate System:
+    - Physics uses normalized coordinates from config (default [-1, 1])
+    - Rendering uses tile-based coordinates (pixels)
+    - CoordinateMapper transforms between spaces for rendering
     """
 
     def __init__(self, config: Optional[PongConfig] = None):
@@ -770,36 +836,53 @@ class PongWorld(World):
         self.total_balls = self.num_worlds * self.balls_per_world
         self.total_paddles = self.num_worlds * self.paddles_per_world
 
-        # Compute tile dimensions and derive arena dimensions from them
-        # This ensures world coordinates match tile pixel coordinates for proper rendering
+        # Physics uses normalized coordinates from config
+        # These are the values used in physics simulation
+        self._arena_half_w = cfg.arena_half_w  # e.g., 1.0
+        self._arena_half_h = cfg.arena_half_h  # e.g., 0.75
+        self._paddle_x = cfg.paddle_x  # e.g., 0.9
+        self._paddle_width = cfg.paddle_width
+        self._paddle_half_height = cfg.paddle_half_height
+        self._ball_radius = cfg.ball_radius
+        self._ball_speed_min = cfg.ball_speed_min
+        self._ball_speed_max = cfg.ball_speed_max
+        self._paddle_speed = cfg.paddle_speed
+
+        # Compute tile dimensions for rendering
         grid_cols = cfg.grid_cols
         grid_rows = cfg.grid_rows
         tile_width = cfg.screen_width // grid_cols
         tile_height = cfg.screen_height // grid_rows
 
-        # Arena dimensions derived from tile size (90% to leave margin)
-        self._arena_half_w = tile_width / 2.0 * 0.9
-        self._arena_half_h = tile_height / 2.0 * 0.9
+        # Create coordinate spaces
+        # Physics space: normalized coordinates from config
+        self.physics_space = CoordinateSpace.centered(
+            cfg.arena_half_w, cfg.arena_half_h
+        )
 
-        # Scale paddle position proportionally (90% of arena half-width)
-        self._paddle_x = self._arena_half_w * 0.9
+        # Render space: preserves physics aspect ratio while fitting in tile
+        # This ensures uniform scaling (no distortion)
+        self.render_space = CoordinateSpace.from_physics_and_tile(
+            self.physics_space, tile_width, tile_height, margin=0.9
+        )
 
-        # Scale other dimensions proportionally to arena size
-        # Original: arena=200, ball_radius=8, paddle_half_height=30
-        scale = self._arena_half_w / 200.0
-        self._ball_radius = cfg.ball_radius * scale
-        self._paddle_half_height = cfg.paddle_half_height * scale
-        self._paddle_width = cfg.paddle_width * scale
+        # Create coordinate mapper for physics -> render transformation
+        self.coord_mapper = CoordinateMapper(
+            physics=self.physics_space,
+            render=self.render_space,
+        )
 
-        # Scale speeds proportionally
-        self._ball_speed_min = cfg.ball_speed_min * scale
-        self._ball_speed_max = cfg.ball_speed_max * scale
-        self._paddle_speed = cfg.paddle_speed * scale
+        # Store render-scaled sizes for asset creation
+        self._render_ball_radius = self.coord_mapper.scale_physics_to_render(cfg.ball_radius)
+        self._render_paddle_half_height = self.coord_mapper.scale_physics_to_render(cfg.paddle_half_height)
+        self._render_paddle_width = self.coord_mapper.scale_physics_to_render(cfg.paddle_width)
 
         # Rendering
         self.renderer: Optional[OpenGLRenderer] = None
         self.assets: Optional[AssetLibrary] = None
         self._wall_instance_ids: List[tuple] = []
+        self._wall_indices_gpu: Optional[wp.array] = None
+        self._wall_y_physics_gpu: Optional[wp.array] = None
 
         # Reset seed (incremented each reset for variety)
         self._reset_seed: int = random.randint(0, 2**31 - 1)
@@ -826,7 +909,7 @@ class PongWorld(World):
         total_entities = self.total_balls + self.total_paddles + self.total_walls
         self.allocate_transforms(total_entities)
 
-        # Register reset kernels using computed (scaled) dimensions
+        # Register reset kernels - physics only, no transforms
         self.arenas.register_reset(
             reset_arena_kernel,
             lambda: [
@@ -848,7 +931,6 @@ class PongWorld(World):
             lambda: [
                 *self.balls.inputs("pos_x", "pos_y", "vel_x", "vel_y", "radius", "active", "world_id"),
                 self.arenas["half_h"],
-                self.transforms,
                 self._get_and_increment_seed(),
                 self.balls_per_world,
                 self._ball_radius,
@@ -862,22 +944,29 @@ class PongWorld(World):
             reset_paddles_kernel,
             lambda: [
                 *self.paddles.inputs("pos_y", "vel", "half_height", "side", "world_id"),
-                self.arenas["paddle_x"],
-                self.transforms,
-                self.total_balls,  # transform_offset
                 self.paddles_per_world,
                 self._paddle_half_height,
             ],
             world_id_component="world_id",
         )
 
+        # Register visual hook to sync transforms after reset
+        self.add_visual_hook(self._sync_transforms_hook)
+
         # Run initial reset
         super().initialize()
         wp.synchronize()
 
+    def _sync_transforms_hook(self, world_mask: wp.array) -> None:
+        """Visual hook called after reset to sync transforms."""
+        self.sync_transforms()
+
     def step(self, dt: float, actions: Optional[wp.array] = None) -> None:
         """
         Execute one simulation step using megakernels.
+
+        Physics kernels update positions in normalized physics space.
+        Transforms are synced separately for rendering.
 
         Args:
             dt: Time step
@@ -901,44 +990,80 @@ class PongWorld(World):
             cfg.paddle_speed,
         ])
 
-        # Ball physics (move + wall bounce)
+        # Ball physics (move + wall bounce) - physics space only
         self.launch(ball_physics_kernel, self.total_balls, [
             *self.balls.inputs("pos_x", "pos_y", "vel_x", "vel_y", "radius", "active", "world_id"),
             self.arenas["half_h"],
-            self.transforms,
             dt,
         ])
 
-        # Paddle physics (move + clamp)
+        # Paddle physics (move + clamp) - physics space only
         self.launch(paddle_physics_kernel, self.total_paddles, [
-            *self.paddles.inputs("pos_y", "vel", "half_height", "side", "world_id"),
+            *self.paddles.inputs("pos_y", "vel", "half_height", "world_id"),
             self.arenas["half_h"],
-            self.arenas["paddle_x"],
-            self.transforms,
-            self.total_balls,  # transform_offset
             dt,
         ])
 
-        # Ball-paddle collision
+        # Ball-paddle collision - physics space only
         self.launch(ball_paddle_collision_kernel, self.total_balls, [
             *self.balls.inputs("pos_x", "pos_y", "vel_x", "vel_y", "radius", "active", "world_id"),
             self.paddles["pos_y"],
             self.paddles["half_height"],
             self.arenas["paddle_x"],
             self.arenas["paddle_width"],
-            self.transforms,
             self.paddles_per_world,
         ])
 
-        # Goal detection
+        # Goal detection - physics space only
         self.launch(goal_detection_kernel, self.total_balls, [
             *self.balls.inputs("pos_x", "pos_y", "radius", "active", "world_id"),
             self.arenas["half_w"],
             self.arenas["goal_left"],
             self.arenas["goal_right"],
             self.arenas["active_balls"],
-            self.transforms,
         ])
+
+        # Sync physics positions to render transforms
+        self.sync_transforms()
+
+    def sync_transforms(self) -> None:
+        """
+        Sync physics positions to render transforms.
+
+        Transforms all entity positions from physics space to render space.
+        Called after physics step and after reset.
+        """
+        phys = self.physics_space
+        render = self.render_space
+
+        # Sync ball transforms
+        self.launch(sync_ball_transforms_kernel, self.total_balls, [
+            *self.balls.inputs("pos_x", "pos_y", "active"),
+            self.transforms,
+            phys.x_min, phys.x_max, phys.y_min, phys.y_max,
+            render.x_min, render.x_max, render.y_min, render.y_max,
+            -1000.0,  # inactive_y
+        ])
+
+        # Sync paddle transforms
+        self.launch(sync_paddle_transforms_kernel, self.total_paddles, [
+            *self.paddles.inputs("pos_y", "side", "world_id"),
+            self.arenas["paddle_x"],
+            self.transforms,
+            self.total_balls,  # transform_offset
+            phys.x_min, phys.x_max, phys.y_min, phys.y_max,
+            render.x_min, render.x_max, render.y_min, render.y_max,
+        ])
+
+        # Sync wall transforms (if initialized)
+        if self._wall_indices_gpu is not None:
+            self.launch(sync_wall_transforms_kernel, len(self._wall_instance_ids) * 2, [
+                self._wall_indices_gpu,
+                self._wall_y_physics_gpu,
+                self.transforms,
+                phys.y_min, phys.y_max,
+                render.y_min, render.y_max,
+            ])
 
     def setup_renderer(self, render: bool = True) -> Optional[OpenGLRenderer]:
         """Setup visualization with the OpenGL renderer."""
@@ -970,20 +1095,22 @@ class PongWorld(World):
             tile_config=tile_config,
         )
 
-        # Create asset library using computed (scaled) dimensions
+        # Create asset library using RENDER-SCALED dimensions
+        # Physics uses normalized coords, assets need render-space sizes
         self.assets = AssetLibrary()
 
-        # Ball asset
-        ball_asset = self.assets.create_sphere("ball", radius=self._ball_radius)
+        # Ball asset (render-scaled radius)
+        ball_asset = self.assets.create_sphere("ball", radius=self._render_ball_radius)
         self.renderer.register_asset(ball_asset, color=(1.0, 1.0, 1.0))
 
-        # Paddle asset
-        paddle_extents = (self._paddle_width / 2, 10.0, self._paddle_half_height)
+        # Paddle asset (render-scaled size)
+        paddle_extents = (self._render_paddle_width / 2, 10.0, self._render_paddle_half_height)
         paddle_asset = self.assets.create_box("paddle", extents=paddle_extents)
         self.renderer.register_asset(paddle_asset, color=(0.5, 0.5, 0.5))
 
-        # Wall assets
-        wall_half_w = self._arena_half_w + 10.0
+        # Wall assets (render-scaled size)
+        render_arena_half_w = self.render_space.half_width
+        wall_half_w = render_arena_half_w + 10.0
         wall_thickness = 5.0
         wall_extents = (wall_half_w, 10.0, wall_thickness)
         wall_asset = self.assets.create_box("wall", extents=wall_extents)
@@ -1031,41 +1158,43 @@ class PongWorld(World):
         # Finalize renderer
         self.renderer.finalize()
 
-        # Set wall transforms (static)
-        self._set_wall_transforms()
+        # Setup wall transform data (physics Y positions + indices for sync)
+        self._setup_wall_transform_data()
 
         # Create score labels
         self.renderer.create_tile_labels(font_size=16, color=(255, 255, 255, 255))
 
         return self.renderer
 
-    def _set_wall_transforms(self) -> None:
-        """Set static wall transforms in the main transforms array."""
-        wall_y_offset = self._arena_half_h + 5.0
+    def _setup_wall_transform_data(self) -> None:
+        """
+        Setup wall transform data for sync_transforms.
+
+        Walls are static - their physics Y positions don't change.
+        We store indices and physics Y values for the sync kernel.
+        """
+        # Wall Y position in physics space (just outside arena)
+        wall_y_physics = self._arena_half_h + 0.05  # Slightly outside in normalized space
 
         # Wall transform offset in main transforms array
         wall_offset = self.total_balls + self.total_paddles
 
         num_walls = len(self._wall_instance_ids) * 2
         wall_indices = np.zeros(num_walls, dtype=np.int32)
-        wall_z = np.zeros(num_walls, dtype=np.float32)
+        wall_y = np.zeros(num_walls, dtype=np.float32)
 
         for i, (top_iid, bottom_iid) in enumerate(self._wall_instance_ids):
             # Use sequential indices relative to wall_offset
             wall_indices[i * 2] = wall_offset + i * 2
             wall_indices[i * 2 + 1] = wall_offset + i * 2 + 1
-            wall_z[i * 2] = wall_y_offset
-            wall_z[i * 2 + 1] = -wall_y_offset
+            wall_y[i * 2] = wall_y_physics       # Top wall
+            wall_y[i * 2 + 1] = -wall_y_physics  # Bottom wall
 
-        wall_indices_gpu = wp.array(wall_indices, dtype=int, device="cuda")
-        wall_z_gpu = wp.array(wall_z, dtype=float, device="cuda")
+        self._wall_indices_gpu = wp.array(wall_indices, dtype=int, device="cuda")
+        self._wall_y_physics_gpu = wp.array(wall_y, dtype=float, device="cuda")
 
-        # Write wall transforms directly to main transforms array
-        self.launch(set_wall_transforms_kernel, num_walls, [
-            wall_indices_gpu,
-            wall_z_gpu,
-            self.transforms,
-        ])
+        # Sync wall transforms immediately
+        self.sync_transforms()
 
     def render(self, time: float) -> None:
         """Render current state."""
