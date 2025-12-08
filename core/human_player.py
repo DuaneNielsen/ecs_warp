@@ -451,10 +451,10 @@ class HumanPlayer:
             frame_start = time.perf_counter()
 
             actions = self._compute_actions()
-            obs, reward, done = self.env.step(actions)
+            result = self.env.step(actions)
 
             # Accumulate reward and update display
-            step_reward = float(reward.numpy()[0])
+            step_reward = float(result.reward.numpy()[0])
             self._episode_reward += step_reward
             self._reward_label.text = f"Reward: {self._episode_reward:.1f}"
 
@@ -463,8 +463,8 @@ class HumanPlayer:
 
             self.env.render()
 
-            if done.numpy()[0]:
-                obs = self.env.reset()
+            if result.done.numpy()[0]:
+                self.env.reset()
                 self._episode_reward = 0.0
 
             elapsed = time.perf_counter() - frame_start

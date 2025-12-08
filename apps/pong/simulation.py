@@ -50,12 +50,12 @@ class PongConfig:
     paddle_x: float = 0.9  # Distance from center (was 180/200)
     paddle_width: float = 0.05  # (was 10/200)
     paddle_half_height: float = 0.15  # (was 30/200)
-    paddle_speed: float = 1.0  # units per second (was 200/200)
+    paddle_speed: float = 2.0  # units per second - fast enough to react
 
     # Ball settings (normalized)
     ball_radius: float = 0.04  # (was 8/200)
-    ball_speed_min: float = 0.75  # (was 150/200)
-    ball_speed_max: float = 1.25  # (was 250/200)
+    ball_speed_min: float = 0.4  # Slower for human playability
+    ball_speed_max: float = 0.7  # Slower for human playability
 
     # Game settings
     win_score: int = 5
@@ -1064,6 +1064,9 @@ class PongWorld(World):
                 phys.y_min, phys.y_max,
                 render.y_min, render.y_max,
             ])
+
+        # Ensure all GPU operations complete before rendering reads transforms
+        wp.synchronize()
 
     def setup_renderer(self, render: bool = True) -> Optional[OpenGLRenderer]:
         """Setup visualization with the OpenGL renderer."""
