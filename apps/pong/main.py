@@ -47,13 +47,13 @@ def parse_args():
     parser.add_argument("--rows", type=int, default=4,
                         help="Grid rows (default: 4)")
 
-    # Game settings
-    parser.add_argument("--ball-speed-min", type=float, default=150.0,
-                        help="Minimum ball speed (default: 150)")
-    parser.add_argument("--ball-speed-max", type=float, default=250.0,
-                        help="Maximum ball speed (default: 250)")
-    parser.add_argument("--paddle-speed", type=float, default=200.0,
-                        help="Paddle speed (default: 200)")
+    # Game settings (normalized coordinates: arena is [-1,1] x [-0.75,0.75])
+    parser.add_argument("--ball-speed-min", type=float, default=0.4,
+                        help="Minimum ball speed in normalized units (default: 0.4)")
+    parser.add_argument("--ball-speed-max", type=float, default=0.7,
+                        help="Maximum ball speed in normalized units (default: 0.7)")
+    parser.add_argument("--paddle-speed", type=float, default=2.0,
+                        help="Paddle speed in normalized units (default: 2.0)")
 
     # Control mode
     parser.add_argument("--no-ai", action="store_true",
