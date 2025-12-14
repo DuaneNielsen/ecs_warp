@@ -14,6 +14,8 @@ Usage:
 
 import sys
 from pathlib import Path
+from typing import Optional
+
 # Add project root for imports
 sys.path.insert(0, str(Path(__file__).parent.parent))
 # Add scratch dir for local ecs_core
@@ -182,8 +184,8 @@ def resolve_ball_ball(
 ) -> wp.vec4:
     """
     Resolve elastic collision between two balls.
-    Returns new velocity for ball A as vec4(vx, vy, 0, 0).
-    Ball B should call this with swapped arguments.
+    Returns vec4(new_vx, new_vy, push_x, push_y) for ball A.
+    push_x/push_y is the position correction to separate balls.
     """
     dx = bx - ax
     dy = by - ay
@@ -191,11 +193,23 @@ def resolve_ball_ball(
     dist = wp.sqrt(dist_sq)
 
     if dist < 0.0001:
-        return wp.vec4(avx, avy, 0.0, 0.0)
+        # Balls exactly overlapping - push apart in random direction
+        return wp.vec4(avx, avy, -0.01, 0.0)
 
     # Normal from A to B
     nx = dx / dist
     ny = dy / dist
+
+    # Calculate overlap
+    min_dist = ar + br
+    overlap = min_dist - dist
+
+    # Position correction: push A away from B by half the overlap
+    push_x = float(0.0)
+    push_y = float(0.0)
+    if overlap > 0.0:
+        push_x = -nx * overlap * 0.5
+        push_y = -ny * overlap * 0.5
 
     # Relative velocity
     dvx = avx - bvx
@@ -204,15 +218,15 @@ def resolve_ball_ball(
     # Relative velocity along normal
     dvn = dvx * nx + dvy * ny
 
-    # Only resolve if approaching
+    # Only change velocity if approaching
     if dvn > 0.0:
-        return wp.vec4(avx, avy, 0.0, 0.0)
+        return wp.vec4(avx, avy, push_x, push_y)
 
     # Elastic collision (equal mass)
     new_vx = avx - dvn * nx
     new_vy = avy - dvn * ny
 
-    return wp.vec4(new_vx, new_vy, 0.0, 0.0)
+    return wp.vec4(new_vx, new_vy, push_x, push_y)
 
 
 # Max balls per world for loop unrolling
@@ -227,7 +241,9 @@ def ball_ball_collision_kernel(
     vel_y: wp.array(dtype=float),
     radius: wp.array(dtype=float),
     world_id: wp.array(dtype=int),
-    # Output: new velocities (double buffer)
+    # Output: new state (double buffer)
+    new_pos_x: wp.array(dtype=float),
+    new_pos_y: wp.array(dtype=float),
     new_vel_x: wp.array(dtype=float),
     new_vel_y: wp.array(dtype=float),
     # Config
@@ -237,7 +253,7 @@ def ball_ball_collision_kernel(
     """
     Ball-ball collision detection and resolution.
 
-    Uses double-buffering: reads from vel_x/vel_y, writes to new_vel_x/new_vel_y.
+    Uses double-buffering for both positions and velocities.
     This avoids race conditions when multiple balls collide.
     """
     tid = wp.tid()
@@ -250,7 +266,9 @@ def ball_ball_collision_kernel(
     avy = vel_y[tid]
     ar = radius[tid]
 
-    # Start with current velocity
+    # Start with current state
+    result_x = ax
+    result_y = ay
     result_vx = avx
     result_vy = avy
 
@@ -275,23 +293,33 @@ def ball_ball_collision_kernel(
             result = resolve_ball_ball(ax, ay, result_vx, result_vy, ar, bx, by, bvx, bvy, br)
             result_vx = result[0]
             result_vy = result[1]
+            result_x = result_x + result[2]  # Add position correction
+            result_y = result_y + result[3]
 
     # Write to double buffer
+    new_pos_x[tid] = result_x
+    new_pos_y[tid] = result_y
     new_vel_x[tid] = result_vx
     new_vel_y[tid] = result_vy
 
 
 @wp.kernel
-def copy_velocities_kernel(
-    src_x: wp.array(dtype=float),
-    src_y: wp.array(dtype=float),
-    dst_x: wp.array(dtype=float),
-    dst_y: wp.array(dtype=float),
+def copy_ball_state_kernel(
+    src_pos_x: wp.array(dtype=float),
+    src_pos_y: wp.array(dtype=float),
+    src_vel_x: wp.array(dtype=float),
+    src_vel_y: wp.array(dtype=float),
+    dst_pos_x: wp.array(dtype=float),
+    dst_pos_y: wp.array(dtype=float),
+    dst_vel_x: wp.array(dtype=float),
+    dst_vel_y: wp.array(dtype=float),
 ):
-    """Copy velocities from double buffer back to main arrays."""
+    """Copy ball state from double buffer back to main arrays."""
     tid = wp.tid()
-    dst_x[tid] = src_x[tid]
-    dst_y[tid] = src_y[tid]
+    dst_pos_x[tid] = src_pos_x[tid]
+    dst_pos_y[tid] = src_pos_y[tid]
+    dst_vel_x[tid] = src_vel_x[tid]
+    dst_vel_y[tid] = src_vel_y[tid]
 
 
 # =============================================================================
@@ -524,6 +552,24 @@ def init_arena_kernel(
 
 
 # =============================================================================
+# Player Input
+# =============================================================================
+
+@wp.kernel
+def apply_player_input_kernel(
+    paddle_vel: wp.array(dtype=float),
+    paddle_side: wp.array(dtype=int),
+    paddle_world_id: wp.array(dtype=int),
+    player_action: wp.array(dtype=float),  # shape (num_worlds,)
+):
+    """Apply player input to left paddles (side=0)."""
+    tid = wp.tid()
+    if paddle_side[tid] == 0:
+        wid = paddle_world_id[tid]
+        paddle_vel[tid] = player_action[wid]
+
+
+# =============================================================================
 # AI Paddle Control
 # =============================================================================
 
@@ -613,7 +659,9 @@ class MultiballPong:
         self.paddles = self.world.register(PADDLE, self.total_paddles)
         self.arenas = self.world.register(ARENA, num_worlds)
 
-        # Double buffer for ball-ball collision
+        # Double buffer for ball-ball collision (positions + velocities)
+        self.new_pos_x = wp.zeros(self.total_balls, dtype=float, device="cuda")
+        self.new_pos_y = wp.zeros(self.total_balls, dtype=float, device="cuda")
         self.new_vel_x = wp.zeros(self.total_balls, dtype=float, device="cuda")
         self.new_vel_y = wp.zeros(self.total_balls, dtype=float, device="cuda")
 
@@ -665,10 +713,15 @@ class MultiballPong:
 
         wp.synchronize()
 
-    def step(self, dt: float):
-        """Execute one simulation step."""
+    def step(self, dt: float, player_actions: Optional[wp.array] = None):
+        """Execute one simulation step.
 
-        # Phase 1: AI paddle control
+        Args:
+            dt: Time step
+            player_actions: Optional array of shape (num_worlds,) with player paddle velocities.
+                           If provided, controls left paddles (side=0). AI controls right paddles.
+        """
+        # Phase 1a: AI paddle control (controls all paddles by default)
         self.world.launch(ai_paddle_kernel, self.total_paddles, [
             self.paddles["pos_y"],
             self.paddles["vel"],
@@ -681,6 +734,15 @@ class MultiballPong:
             self.paddle_speed,
             self.total_balls,
         ])
+
+        # Phase 1b: Apply player input (overwrites left paddle velocity)
+        if player_actions is not None:
+            self.world.launch(apply_player_input_kernel, self.total_paddles, [
+                self.paddles["vel"],
+                self.paddles["side"],
+                self.paddles["world_id"],
+                player_actions,
+            ])
 
         # Phase 2: Ball motion (integrate + wall bounce) - FUSED
         self.world.launch(ball_motion_kernel, self.total_balls, [
@@ -712,16 +774,22 @@ class MultiballPong:
             self.balls["vel_y"],
             self.balls["radius"],
             self.balls["world_id"],
+            self.new_pos_x,
+            self.new_pos_y,
             self.new_vel_x,
             self.new_vel_y,
             self.balls_per_world,
             self.total_balls,
         ])
 
-        # Copy new velocities back
-        self.world.launch(copy_velocities_kernel, self.total_balls, [
+        # Copy new state back (positions + velocities)
+        self.world.launch(copy_ball_state_kernel, self.total_balls, [
+            self.new_pos_x,
+            self.new_pos_y,
             self.new_vel_x,
             self.new_vel_y,
+            self.balls["pos_x"],
+            self.balls["pos_y"],
             self.balls["vel_x"],
             self.balls["vel_y"],
         ])
@@ -866,49 +934,120 @@ class MultiballPong:
 # Main
 # =============================================================================
 
-def main():
+def run_demo():
+    """Run in demo mode with AI controlling all paddles."""
     import time
 
-    # Create simulation
     sim = MultiballPong(
         num_worlds=16,
         balls_per_world=4,
         paddles_per_world=2,
     )
 
-    # Initialize and setup renderer
     sim.initialize()
     sim.setup_renderer()
     sim.sync_transforms()
 
     print("=" * 50)
-    print(f"Multi-Ball Pong")
+    print("Multi-Ball Pong - Demo Mode")
     print("=" * 50)
     print(f"Worlds: {sim.num_worlds}")
     print(f"Balls per world: {sim.balls_per_world}")
+    print("All paddles AI-controlled.")
     print("Close window to exit.")
     print("=" * 50)
 
-    # Main loop
+    dt = 1.0 / 60.0
+    frame_time = 0.0
+
+    while sim.is_running():
+        start = time.perf_counter()
+        sim.step(dt)
+        sim.sync_transforms()
+        sim.render(frame_time)
+        frame_time += dt
+        elapsed = time.perf_counter() - start
+        if elapsed < dt:
+            time.sleep(dt - elapsed)
+
+
+def run_human():
+    """Run in human play mode with keyboard controls."""
+    import time
+    from pyglet.window import key
+
+    # Single world for human play
+    sim = MultiballPong(
+        num_worlds=1,
+        balls_per_world=4,
+        paddles_per_world=2,
+    )
+
+    sim.initialize()
+    sim.setup_renderer()
+    sim.sync_transforms()
+
+    # Get keyboard state from renderer window
+    window = sim.renderer._renderer.window
+    keys = key.KeyStateHandler()
+    window.push_handlers(keys)
+
+    # Player action buffer
+    player_action = wp.zeros(1, dtype=float, device="cuda")
+    paddle_speed = sim.paddle_speed
+
+    print("=" * 50)
+    print("Multi-Ball Pong - Human Play")
+    print("=" * 50)
+    print(f"Balls: {sim.balls_per_world}")
+    print()
+    print("Controls:")
+    print("  W / UP    - Move paddle up")
+    print("  S / DOWN  - Move paddle down")
+    print()
+    print("You control the RED paddle on the left.")
+    print("AI controls the GREEN paddle on the right.")
+    print("Close window to exit.")
+    print("=" * 50)
+
     dt = 1.0 / 60.0
     frame_time = 0.0
 
     while sim.is_running():
         start = time.perf_counter()
 
-        # Step simulation
-        sim.step(dt)
+        # Read keyboard input
+        vel = 0.0
+        if keys[key.W] or keys[key.UP]:
+            vel = paddle_speed
+        elif keys[key.S] or keys[key.DOWN]:
+            vel = -paddle_speed
 
-        # Sync and render
+        # Update action buffer
+        player_action.fill_(vel)
+
+        # Step with player input
+        sim.step(dt, player_action)
         sim.sync_transforms()
         sim.render(frame_time)
 
         frame_time += dt
-
-        # Frame timing
         elapsed = time.perf_counter() - start
         if elapsed < dt:
             time.sleep(dt - elapsed)
+
+
+def main():
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Multi-Ball Pong")
+    parser.add_argument("--demo", action="store_true", help="Demo mode (AI vs AI)")
+    args = parser.parse_args()
+
+    if args.demo:
+        run_demo()
+    else:
+        run_human()
 
 
 if __name__ == "__main__":
