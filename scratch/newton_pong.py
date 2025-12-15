@@ -12,6 +12,7 @@ Controls:
 - ESC/Q: Quit
 """
 
+import time
 import warnings
 import numpy as np
 import warp as wp
@@ -56,6 +57,9 @@ class PongGame:
         # Score tracking
         self.score_left = 0
         self.score_right = 0
+
+        # Performance tracking
+        self.step_times = []
 
         # Key state tracking for reset
         self.r_key_was_pressed = False
@@ -327,6 +331,8 @@ class PongGame:
 
     def step(self):
         """Advance simulation by one frame."""
+        start_time = time.perf_counter()
+
         # Apply paddle control before simulation (velocity-based)
         self._apply_paddle_control()
 
@@ -346,6 +352,10 @@ class PongGame:
 
         self.sim_time += self.frame_dt
 
+        # Track step time
+        elapsed = (time.perf_counter() - start_time) * 1000  # ms
+        self.step_times.append(elapsed)
+
     def render(self):
         """Render the current state."""
         if self.viewer is None:
@@ -358,6 +368,19 @@ class PongGame:
     def test(self):
         """Test method for compatibility with newton.examples.run."""
         pass
+
+    def print_performance_stats(self):
+        """Print performance statistics."""
+        if len(self.step_times) < 10:
+            return
+
+        times = np.array(self.step_times[10:])  # Skip warmup
+        print(f"\nRigid Body Pong Performance:")
+        print(f"  Mean step time: {np.mean(times):.3f} ms")
+        print(f"  Std step time:  {np.std(times):.3f} ms")
+        print(f"  Min step time:  {np.min(times):.3f} ms")
+        print(f"  Max step time:  {np.max(times):.3f} ms")
+        print(f"  Steps/second:   {1000 / np.mean(times):.1f}")
 
 
 def main():
@@ -389,9 +412,19 @@ def main():
 
     # Run with graceful window close handling
     try:
-        while viewer.is_running():
-            game.step()
-            game.render()
+        headless = hasattr(args, 'headless') and args.headless
+        num_frames = getattr(args, 'num_frames', 0)
+
+        if headless and num_frames > 0:
+            # Benchmark mode - run fixed number of frames
+            for _ in range(num_frames):
+                game.step()
+                game.render()
+        else:
+            # Interactive mode
+            while viewer.is_running():
+                game.step()
+                game.render()
     except (ctypes.ArgumentError, Exception) as e:
         # Handle X11 window close race condition
         if "NoneType" in str(e):
@@ -399,6 +432,7 @@ def main():
         else:
             raise
 
+    game.print_performance_stats()
     print(f"\nFinal Score: Left {game.score_left} - Right {game.score_right}")
 
 
