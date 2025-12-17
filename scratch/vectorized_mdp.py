@@ -15,6 +15,7 @@ TODO: Add multi-dimensional array example. Currently all fields are scalars per 
       Need to handle cases like N obstacles per world, variable-length entity lists,
       or 2D grid states. Consider: wp.array2d, nested indexing patterns, and how
       reset handles per-world variable-size data.
+      See: scratch/archetypes_and_entity_pooling.md for entity spawn/despawn patterns.
 
 TODO: Add wrapper functions. Currently reset is built into the step loop, but we need
       composable wrappers for:
