@@ -27,10 +27,21 @@ TODO: Consider ECS design patterns. Currently reset takes the entire State, but 
       we want systems that operate on substates (e.g., physics system only needs position
       and velocity). Questions:
       - Can we compose multiple wp.structs or have systems take partial views?
-      - Benchmark wp.graphs API to see if it fuses multiple kernel launches
-      - If graphs eliminate launch overhead, we can use cleaner per-system kernels
-        instead of monolithic step kernels
-      - Compare: one big kernel vs graph of small kernels vs raw multiple launches
+
+TODO: wp.ScopedCapture / CUDA Graphs benchmarked (see benchmark_graphs.py):
+      - At 1M worlds: Graphs 4.75x faster than separate launches (Python overhead dominated)
+      - At 10M worlds: Graphs provide NO benefit (memory bandwidth dominated)
+      - Fused kernel always wins at scale due to single memory pass vs N passes
+      - Conclusion: Graphs help small workloads, but can't fix memory bandwidth problem
+
+TODO: Investigate kernel fusion via wp.Tape + NVRTC. Tape already traces kernel launches
+      for autodiff and knows input/output dependencies. Could potentially:
+      - Analyze recorded kernel sequence and data dependencies
+      - Generate fused CUDA source combining multiple kernels
+      - Compile at runtime with NVRTC (which Warp already uses)
+      - Replace N kernel launches with 1 fused kernel
+      This would give ECS-style code organization with fused-kernel performance.
+      See: tape.visualize() for existing dependency graph infrastructure.
 """
 
 import warp as wp
