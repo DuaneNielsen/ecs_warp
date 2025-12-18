@@ -220,11 +220,10 @@ def is_blocked(terrain: Layer, width: int, height: int,
 
 
 @wp.func
-def is_on_goal(goals: Positions, world_idx: int, x: int, y: int) -> bool:
+def is_on_goal(goals: Positions, world_idx: int, pos: wp.vec2i) -> bool:
     """Check if position matches any goal in the world."""
     for g in range(goals.count[world_idx]):
-        goal = goals.data[world_idx, g]
-        if goal[X] == x and goal[Y] == y:
+        if goals.data[world_idx, g][X] == pos[X] and goals.data[world_idx, g][Y] == pos[Y]:
             return True
     return False
 
@@ -266,15 +265,11 @@ def reward_system(state: State, config: Config, reward: wp.array(dtype=wp.float3
     """System: Compute reward based on goals and terrain."""
     i = wp.tid()
     pos = state.pos.data[i, 0]
-    x = pos[X]
-    y = pos[Y]
 
-    # Check if on lava (negative reward)
-    terrain_val = get_terrain(state.terrain, config.grid_width, i, x, y)
+    terrain_val = get_terrain(state.terrain, config.grid_width, i, pos[X], pos[Y])
     if terrain_val == TERRAIN_LAVA:
         reward[i] = -1.0
-    # Check if on any goal
-    elif is_on_goal(state.goals, i, x, y):
+    elif is_on_goal(state.goals, i, pos):
         reward[i] = 1.0
     else:
         reward[i] = 0.0
@@ -285,15 +280,11 @@ def terminated_system(state: State, config: Config, terminated: wp.array(dtype=w
     """System: Check termination conditions (goal or death)."""
     i = wp.tid()
     pos = state.pos.data[i, 0]
-    x = pos[X]
-    y = pos[Y]
 
-    # Check lava (death)
-    terrain_val = get_terrain(state.terrain, config.grid_width, i, x, y)
+    terrain_val = get_terrain(state.terrain, config.grid_width, i, pos[X], pos[Y])
     if terrain_val == TERRAIN_LAVA:
         terminated[i] = 3  # DEAD
-    # Check goal
-    elif is_on_goal(state.goals, i, x, y):
+    elif is_on_goal(state.goals, i, pos):
         terminated[i] = 1  # TERMINATED (goal reached)
     else:
         terminated[i] = 0  # NOT_TERMINATED
