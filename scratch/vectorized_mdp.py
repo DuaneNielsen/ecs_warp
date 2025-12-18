@@ -383,14 +383,8 @@ def action_mask_system(
     y = state.pos.y[i]
 
     for a in range(4):
-        nx = x + dx[a]
-        ny = y + dy[a]
-
-        in_bounds = (nx >= 0) and (nx < config.grid_width) and (ny >= 0) and (ny < config.grid_height)
-        idx = wp.clamp(ny, 0, config.grid_height - 1) * config.grid_width + wp.clamp(nx, 0, config.grid_width - 1)
-        passable = state.terrain.data[i, idx] != TERRAIN_WALL
-
-        action_mask.mask[i, a] = wp.where(in_bounds and passable, 1, 0)
+        blocked = is_blocked(state.terrain, config.grid_width, config.grid_height, i, x + dx[a], y + dy[a])
+        action_mask.mask[i, a] = wp.where(blocked, 0, 1)
 
 
 # Action direction offsets: up, down, left, right
