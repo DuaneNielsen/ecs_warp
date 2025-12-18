@@ -247,24 +247,15 @@ def movement_system(
     action: wp.array(dtype=wp.int32),
     state: State,
     config: Config,
+    delta: wp.array(dtype=wp.vec2i),
 ):
     """System: Move entities based on action, respecting terrain."""
     i = wp.tid()
     pos = state.pos.data[i]
-    new_x = pos[X]
-    new_y = pos[Y]
+    new_pos = pos + delta[action[i]]
 
-    if action[i] == ACTION_UP:
-        new_y = pos[Y] + 1
-    elif action[i] == ACTION_DOWN:
-        new_y = pos[Y] - 1
-    elif action[i] == ACTION_LEFT:
-        new_x = pos[X] - 1
-    elif action[i] == ACTION_RIGHT:
-        new_x = pos[X] + 1
-
-    if not is_blocked(state.terrain, config.grid_width, config.grid_height, i, new_x, new_y):
-        state.pos.data[i] = wp.vec2i(new_x, new_y)
+    if not is_blocked(state.terrain, config.grid_width, config.grid_height, i, new_pos[X], new_pos[Y]):
+        state.pos.data[i] = new_pos
 
 
 @wp.kernel
@@ -373,21 +364,20 @@ def action_mask_system(
     state: State,
     config: Config,
     action_mask: ActionMask,
-    dx: wp.array(dtype=wp.int32),
-    dy: wp.array(dtype=wp.int32),
+    delta: wp.array(dtype=wp.vec2i),
 ):
     """Compute legal action mask from position and terrain lookup."""
     i = wp.tid()
     pos = state.pos.data[i]
 
     for a in range(4):
-        blocked = is_blocked(state.terrain, config.grid_width, config.grid_height, i, pos[X] + dx[a], pos[Y] + dy[a])
+        new_pos = pos + delta[a]
+        blocked = is_blocked(state.terrain, config.grid_width, config.grid_height, i, new_pos[X], new_pos[Y])
         action_mask.mask[i, a] = wp.where(blocked, 0, 1)
 
 
 # Action direction offsets: up, down, left, right
-ACTION_DX = wp.array([0, 0, -1, 1], dtype=wp.int32)
-ACTION_DY = wp.array([1, -1, 0, 0], dtype=wp.int32)
+ACTION_DELTA = wp.array([wp.vec2i(0, 1), wp.vec2i(0, -1), wp.vec2i(-1, 0), wp.vec2i(1, 0)], dtype=wp.vec2i)
 
 
 # =============================================================================
@@ -438,7 +428,7 @@ def create_step(transition_f, reward_f, termination_f, reset_f, obs_f):
 def gridworld_transition(state, action, config):
     """Transition: move agent and increment episode length."""
     n = config.num_worlds
-    wp.launch(movement_system, dim=n, inputs=[action, state, config])
+    wp.launch(movement_system, dim=n, inputs=[action, state, config, ACTION_DELTA])
     wp.launch(episode_step_system, dim=n, inputs=[state])
 
 
@@ -465,7 +455,7 @@ def gridworld_obs(state, obs_buf, config):
 def gridworld_action_mask(state, action_mask_buf, config):
     """Action mask: 1 = legal, 0 = blocked by wall or bounds."""
     wp.launch(action_mask_system, dim=config.num_worlds,
-              inputs=[state, config, action_mask_buf, ACTION_DX, ACTION_DY])
+              inputs=[state, config, action_mask_buf, ACTION_DELTA])
 
 
 # Create the gridworld step function using the framework
@@ -497,7 +487,7 @@ def obs(state: State, obs_buf: Obs, config: Config) -> Obs:
 def action_mask(state: State, action_mask_buf: ActionMask, config: Config) -> ActionMask:
     """Generate legal action mask."""
     wp.launch(action_mask_system, dim=config.num_worlds,
-              inputs=[state, config, action_mask_buf, ACTION_DX, ACTION_DY])
+              inputs=[state, config, action_mask_buf, ACTION_DELTA])
     return action_mask_buf
 
 
