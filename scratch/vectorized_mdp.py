@@ -226,11 +226,10 @@ def get_terrain(terrain: Layer, width: int, world_idx: int, x: int, y: int) -> i
 def is_blocked(terrain: Layer, width: int, height: int,
                world_idx: int, x: int, y: int) -> bool:
     """Check if position is blocked (wall or out of bounds)."""
-    if x < 0 or x >= width:
-        return True
-    if y < 0 or y >= height:
-        return True
-    return get_terrain(terrain, width, world_idx, x, y) == TERRAIN_WALL
+    out_of_bounds = (x < 0) or (x >= width) or (y < 0) or (y >= height)
+    idx = wp.clamp(y, 0, height - 1) * width + wp.clamp(x, 0, width - 1)
+    is_wall = terrain.data[world_idx, idx] == TERRAIN_WALL
+    return out_of_bounds or is_wall
 
 
 @wp.func
