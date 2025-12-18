@@ -223,7 +223,8 @@ def is_blocked(terrain: Layer, width: int, height: int,
 def is_on_goal(goals: Positions, world_idx: int, pos: wp.vec2i) -> bool:
     """Check if position matches any goal in the world."""
     for g in range(goals.count[world_idx]):
-        if goals.data[world_idx, g][X] == pos[X] and goals.data[world_idx, g][Y] == pos[Y]:
+        diff = goals.data[world_idx, g] - pos
+        if (diff[X] | diff[Y]) == 0:
             return True
     return False
 
