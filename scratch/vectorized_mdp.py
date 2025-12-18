@@ -8,8 +8,7 @@ Architecture:
 - State: Mutable per-world state
 
 Data Representations:
-- Position: Single (x, y) per world - for agent, spawn
-- Positions: Sparse list of (x, y) per world - for goals, monsters
+- Positions: List of vec2i per world (max_count=1 default) - for agent, spawn, goals
 - Layer: Dense grid per world - for terrain (walls, lava, etc)
 
 Actions: 0=up, 1=down, 2=left, 3=right
@@ -54,18 +53,6 @@ TERRAIN_LAVA = 2
 # =============================================================================
 
 @wp.struct
-class Position:
-    """Single position per world - array of vec2i."""
-    data: wp.array(dtype=wp.vec2i)  # (num_worlds,)
-
-    @staticmethod
-    def create(num_worlds: int) -> 'Position':
-        pos = Position()
-        pos.data = wp.zeros(num_worlds, dtype=wp.vec2i)
-        return pos
-
-
-@wp.struct
 class Layer:
     """Dense grid layer per world (e.g., terrain)."""
     data: wp.array2d(dtype=wp.int32)  # (num_worlds, grid_width * grid_height)
@@ -79,12 +66,12 @@ class Layer:
 
 @wp.struct
 class Positions:
-    """Sparse list of positions per world (e.g., goals) - 2D array of vec2i."""
+    """List of positions per world - 2D array of vec2i."""
     data: wp.array2d(dtype=wp.vec2i)  # (num_worlds, max_count)
     count: wp.array(dtype=wp.int32)
 
     @staticmethod
-    def create(num_worlds: int, max_count: int) -> 'Positions':
+    def create(num_worlds: int, max_count: int = 1) -> 'Positions':
         pos = Positions()
         pos.data = wp.zeros((num_worlds, max_count), dtype=wp.vec2i)
         pos.count = wp.zeros(num_worlds, dtype=wp.int32)
@@ -117,7 +104,7 @@ class Config:
 
     # Level layout (template data for reset)
     terrain: Layer
-    spawn: Position
+    spawn: Positions
     goals: Positions
 
     @staticmethod
@@ -134,7 +121,7 @@ class Config:
         config.grid_height = grid_height
         config.max_goals = max_goals
         config.terrain = Layer.create(num_worlds, grid_width, grid_height)
-        config.spawn = Position.create(num_worlds)
+        config.spawn = Positions.create(num_worlds)
         config.goals = Positions.create(num_worlds, max_goals)
         return config
 
@@ -146,20 +133,20 @@ class Config:
 @wp.struct
 class State:
     """Mutable runtime state - live copies that can change during episodes."""
-    pos: Position
+    pos: Positions
     episode: EpisodeState
     terrain: Layer
-    spawn: Position
+    spawn: Positions
     goals: Positions
 
     @staticmethod
     def create(config: Config) -> 'State':
         """Allocate state arrays (call reset() to initialize values)."""
         state = State()
-        state.pos = Position.create(config.num_worlds)
+        state.pos = Positions.create(config.num_worlds)
         state.episode = EpisodeState.create(config.num_worlds)
         state.terrain = Layer.create(config.num_worlds, config.grid_width, config.grid_height)
-        state.spawn = Position.create(config.num_worlds)
+        state.spawn = Positions.create(config.num_worlds)
         state.goals = Positions.create(config.num_worlds, config.max_goals)
         return state
 
@@ -251,11 +238,11 @@ def movement_system(
 ):
     """System: Move entities based on action, respecting terrain."""
     i = wp.tid()
-    pos = state.pos.data[i]
+    pos = state.pos.data[i, 0]
     new_pos = pos + delta[action[i]]
 
     if not is_blocked(state.terrain, config.grid_width, config.grid_height, i, new_pos[X], new_pos[Y]):
-        state.pos.data[i] = new_pos
+        state.pos.data[i, 0] = new_pos
 
 
 @wp.kernel
@@ -269,7 +256,7 @@ def episode_step_system(state: State):
 def obs_system(state: State, config: Config, obs: Obs):
     """System: Generate normalized position observations."""
     i = wp.tid()
-    pos = state.pos.data[i]
+    pos = state.pos.data[i, 0]
     obs.x[i] = wp.float32(pos[X]) / wp.float32(config.grid_width - 1)
     obs.y[i] = wp.float32(pos[Y]) / wp.float32(config.grid_height - 1)
 
@@ -278,7 +265,7 @@ def obs_system(state: State, config: Config, obs: Obs):
 def reward_system(state: State, config: Config, reward: wp.array(dtype=wp.float32)):
     """System: Compute reward based on goals and terrain."""
     i = wp.tid()
-    pos = state.pos.data[i]
+    pos = state.pos.data[i, 0]
     x = pos[X]
     y = pos[Y]
 
@@ -297,7 +284,7 @@ def reward_system(state: State, config: Config, reward: wp.array(dtype=wp.float3
 def terminated_system(state: State, config: Config, terminated: wp.array(dtype=wp.int32)):
     """System: Check termination conditions (goal or death)."""
     i = wp.tid()
-    pos = state.pos.data[i]
+    pos = state.pos.data[i, 0]
     x = pos[X]
     y = pos[Y]
 
@@ -322,11 +309,11 @@ def reset_system(
     i = wp.tid()
     if reset_flags[i] != 0:
         # Reset position to spawn
-        state.pos.data[i] = config.spawn.data[i]
+        state.pos.data[i, 0] = config.spawn.data[i, 0]
         state.episode.length[i] = 0
 
         # Copy spawn from config
-        state.spawn.data[i] = config.spawn.data[i]
+        state.spawn.data[i, 0] = config.spawn.data[i, 0]
 
         # Copy terrain from config
         grid_size = config.grid_width * config.grid_height
@@ -354,7 +341,7 @@ def info_capture_system(terminated: wp.array(dtype=wp.int32), state: State, info
     i = wp.tid()
     if terminated[i] != 0:
         info.final_episode_length[i] = state.episode.length[i]
-        pos = state.pos.data[i]
+        pos = state.pos.data[i, 0]
         info.terminal_x[i] = pos[X]
         info.terminal_y[i] = pos[Y]
 
@@ -368,7 +355,7 @@ def action_mask_system(
 ):
     """Compute legal action mask from position and terrain lookup."""
     i = wp.tid()
-    pos = state.pos.data[i]
+    pos = state.pos.data[i, 0]
 
     for a in range(4):
         new_pos = pos + delta[a]
@@ -520,7 +507,7 @@ def set_spawn_kernel(config: Config, world_idx: int, x: int, y: int):
     """Set spawn position for a specific world."""
     i = wp.tid()
     if i == 0:
-        config.spawn.data[world_idx] = wp.vec2i(x, y)
+        config.spawn.data[world_idx, 0] = wp.vec2i(x, y)
 
 
 def set_terrain(config: Config, world_idx: int,
@@ -599,7 +586,7 @@ def print_grid(state: State, config: Config, world_idx: int = 0):
     terrain_np = state.terrain.data.numpy()
     goals_np = state.goals.data.numpy()[world_idx]  # (max_goals, 2)
     goals_count = state.goals.count.numpy()[world_idx]
-    pos_np = state.pos.data.numpy()[world_idx]  # (2,)
+    pos_np = state.pos.data.numpy()[world_idx, 0]  # (2,)
 
     # Build goal set for fast lookup
     goal_set = {(goals_np[i, X], goals_np[i, Y]) for i in range(goals_count)}
@@ -772,7 +759,7 @@ if __name__ == "__main__":
     pos_np = state.pos.data.numpy()
 
     for i in range(config.num_worlds):
-        print(f"  World {i}: pos=({pos_np[i, X]}, {pos_np[i, Y]})")
+        print(f"  World {i}: pos=({pos_np[i, 0, X]}, {pos_np[i, 0, Y]})")
 
     print("\nWorld 0 (maze with goal):")
     print_grid(state, config, 0)
