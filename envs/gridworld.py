@@ -431,6 +431,37 @@ def reset_goals_tiled(
         wp.tile_store(dst_y[world], gy)
 
 
+# =============================================================================
+# 2D Reset Kernels (for grids larger than MAX_GRID_SIZE)
+# =============================================================================
+
+@wp.kernel
+def reset_terrain_2d(
+    reset_flags: wp.array(dtype=wp.int32),
+    src: wp.array2d(dtype=wp.int32),
+    dst: wp.array2d(dtype=wp.int32),
+):
+    """2D terrain copy - one thread per cell."""
+    world, cell = wp.tid()
+    if reset_flags[world] != 0:
+        dst[world, cell] = src[world, cell]
+
+
+@wp.kernel
+def reset_goals_2d(
+    reset_flags: wp.array(dtype=wp.int32),
+    src_x: wp.array2d(dtype=wp.int32),
+    src_y: wp.array2d(dtype=wp.int32),
+    dst_x: wp.array2d(dtype=wp.int32),
+    dst_y: wp.array2d(dtype=wp.int32),
+):
+    """2D goals copy - one thread per goal."""
+    world, goal = wp.tid()
+    if reset_flags[world] != 0:
+        dst_x[world, goal] = src_x[world, goal]
+        dst_y[world, goal] = src_y[world, goal]
+
+
 @wp.kernel
 def info_clear_system(info: Info):
     """System: Clear info buffers."""
@@ -505,17 +536,30 @@ def termination(state, done_buf, config):
 def reset(reset_flags, state, config):
     """Reset: copy from config to state for flagged worlds."""
     n = config.num_worlds
+    grid_size = config.grid_width * config.grid_height
+
     # Scalar resets (pos, episode, spawn, goal count)
     wp.launch(reset_scalars_system, dim=n, inputs=[reset_flags, state, config])
-    # Tiled terrain copy
-    wp.launch_tiled(reset_terrain_tiled, dim=n,
-                    inputs=[reset_flags, config.terrain.data, state.terrain.data],
-                    block_dim=MAX_GRID_SIZE)
-    # Tiled goals copy
-    wp.launch_tiled(reset_goals_tiled, dim=n,
-                    inputs=[reset_flags, config.goals.x, config.goals.y,
-                            state.goals.x, state.goals.y],
-                    block_dim=MAX_GOALS)
+
+    # Terrain copy - tiled for small grids, 2D for large
+    if grid_size <= MAX_GRID_SIZE:
+        wp.launch_tiled(reset_terrain_tiled, dim=n,
+                        inputs=[reset_flags, config.terrain.data, state.terrain.data],
+                        block_dim=MAX_GRID_SIZE)
+    else:
+        wp.launch(reset_terrain_2d, dim=(n, grid_size),
+                  inputs=[reset_flags, config.terrain.data, state.terrain.data])
+
+    # Goals copy - tiled for small, 2D for large
+    if config.max_goals <= MAX_GOALS:
+        wp.launch_tiled(reset_goals_tiled, dim=n,
+                        inputs=[reset_flags, config.goals.x, config.goals.y,
+                                state.goals.x, state.goals.y],
+                        block_dim=MAX_GOALS)
+    else:
+        wp.launch(reset_goals_2d, dim=(n, config.max_goals),
+                  inputs=[reset_flags, config.goals.x, config.goals.y,
+                          state.goals.x, state.goals.y])
 
 
 def obs(state, obs_buf, config):

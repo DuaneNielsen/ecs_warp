@@ -12,22 +12,20 @@ NUM_STEPS = 1000
 WARMUP_STEPS = 100
 
 # Grid configurations: (width, height, max_goals, name)
-# MAX_GRID_SIZE=1024 limits us to 32x32 with tile ops
+# Grids <= 1024 use tiled ops, larger use 2D kernel
 CONFIGS = [
-    (8, 8, 4, "small"),      # 64 cells
-    (16, 16, 8, "medium"),   # 256 cells
-    (32, 32, 16, "large"),   # 1024 cells (max for tile ops)
+    (8, 8, 4, "8x8"),        # 64 cells (tiled)
+    (16, 16, 8, "16x16"),    # 256 cells (tiled)
+    (32, 32, 16, "32x32"),   # 1024 cells (tiled, max)
+    (64, 64, 32, "64x64"),   # 4096 cells (2D kernel)
+    (128, 128, 32, "128x128"),  # 16384 cells (2D kernel)
 ]
 
 
 def benchmark_config(grid_width, grid_height, max_goals, name):
     """Benchmark a single grid configuration."""
-
-    # Verify grid fits in MAX_GRID_SIZE
     grid_size = grid_width * grid_height
-    if grid_size > gridworld.MAX_GRID_SIZE:
-        print(f"  Skipping {name}: grid_size {grid_size} > MAX_GRID_SIZE {gridworld.MAX_GRID_SIZE}")
-        return None
+    method = "tiled" if grid_size <= gridworld.MAX_GRID_SIZE else "2D"
 
     # Create MDP
     init, step = create_mdp_from_module(gridworld)
@@ -76,6 +74,7 @@ def benchmark_config(grid_width, grid_height, max_goals, name):
     return {
         "name": name,
         "grid_size": grid_size,
+        "method": method,
         "steps_per_sec": steps_per_sec,
         "world_steps_per_sec": world_steps_per_sec,
         "elapsed": elapsed,
@@ -91,21 +90,21 @@ def main():
 
     results = []
     for grid_width, grid_height, max_goals, name in CONFIGS:
-        print(f"\n{name.upper()} ({grid_width}x{grid_height}, {max_goals} goals):")
+        print(f"\n{name} ({max_goals} goals):")
         result = benchmark_config(grid_width, grid_height, max_goals, name)
         if result:
             results.append(result)
-            print(f"  Grid cells: {result['grid_size']}")
+            print(f"  Grid cells: {result['grid_size']} ({result['method']})")
             print(f"  Time: {result['elapsed']:.3f}s")
             print(f"  Steps/sec: {result['steps_per_sec']:,.0f}")
             print(f"  World-steps/sec: {result['world_steps_per_sec']:,.0f}")
 
     print("\n" + "=" * 60)
     print("Summary:")
-    print(f"{'Config':<12} {'Grid':<8} {'Steps/s':>12} {'World-steps/s':>15}")
-    print("-" * 50)
+    print(f"{'Config':<10} {'Grid':>6} {'Method':<6} {'Steps/s':>10} {'World-steps/s':>15}")
+    print("-" * 55)
     for r in results:
-        print(f"{r['name']:<12} {r['grid_size']:<8} {r['steps_per_sec']:>12,.0f} {r['world_steps_per_sec']:>15,.0f}")
+        print(f"{r['name']:<10} {r['grid_size']:>6} {r['method']:<6} {r['steps_per_sec']:>10,.0f} {r['world_steps_per_sec']:>15,.0f}")
 
 
 if __name__ == "__main__":
