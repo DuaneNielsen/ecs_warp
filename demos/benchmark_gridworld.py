@@ -12,20 +12,19 @@ NUM_STEPS = 1000
 WARMUP_STEPS = 100
 
 # Grid configurations: (width, height, max_goals, name)
-# Grids <= 1024 use tiled ops, larger use 2D kernel
 CONFIGS = [
-    (8, 8, 4, "8x8"),        # 64 cells (tiled)
-    (16, 16, 8, "16x16"),    # 256 cells (tiled)
-    (32, 32, 16, "32x32"),   # 1024 cells (tiled, max)
-    (64, 64, 32, "64x64"),   # 4096 cells (2D kernel)
-    (128, 128, 32, "128x128"),  # 16384 cells (2D kernel)
+    (8, 8, 4, "8x8"),          # 64 cells
+    (32, 32, 16, "32x32"),     # 1,024 cells
+    (64, 64, 32, "64x64"),     # 4,096 cells
+    (128, 128, 32, "128x128"), # 16,384 cells
+    (256, 256, 32, "256x256"), # 65,536 cells
+    (512, 512, 32, "512x512"), # 262,144 cells
 ]
 
 
 def benchmark_config(grid_width, grid_height, max_goals, name):
     """Benchmark a single grid configuration."""
     grid_size = grid_width * grid_height
-    method = "tiled" if grid_size <= gridworld.MAX_GRID_SIZE else "2D"
 
     # Create MDP
     init, step = create_mdp_from_module(gridworld)
@@ -74,7 +73,6 @@ def benchmark_config(grid_width, grid_height, max_goals, name):
     return {
         "name": name,
         "grid_size": grid_size,
-        "method": method,
         "steps_per_sec": steps_per_sec,
         "world_steps_per_sec": world_steps_per_sec,
         "elapsed": elapsed,
@@ -94,17 +92,17 @@ def main():
         result = benchmark_config(grid_width, grid_height, max_goals, name)
         if result:
             results.append(result)
-            print(f"  Grid cells: {result['grid_size']} ({result['method']})")
+            print(f"  Grid cells: {result['grid_size']:,}")
             print(f"  Time: {result['elapsed']:.3f}s")
             print(f"  Steps/sec: {result['steps_per_sec']:,.0f}")
             print(f"  World-steps/sec: {result['world_steps_per_sec']:,.0f}")
 
     print("\n" + "=" * 60)
     print("Summary:")
-    print(f"{'Config':<10} {'Grid':>6} {'Method':<6} {'Steps/s':>10} {'World-steps/s':>15}")
-    print("-" * 55)
+    print(f"{'Config':<10} {'Grid':>10} {'Steps/s':>10} {'World-steps/s':>15}")
+    print("-" * 50)
     for r in results:
-        print(f"{r['name']:<10} {r['grid_size']:>6} {r['method']:<6} {r['steps_per_sec']:>10,.0f} {r['world_steps_per_sec']:>15,.0f}")
+        print(f"{r['name']:<10} {r['grid_size']:>10,} {r['steps_per_sec']:>10,.0f} {r['world_steps_per_sec']:>15,.0f}")
 
 
 if __name__ == "__main__":
