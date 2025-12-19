@@ -63,7 +63,7 @@ class Layer:
     data: wp.array2d(dtype=wp.int32)  # (num_worlds, grid_width * grid_height)
 
     @staticmethod
-    def create(num_worlds: int, grid_width: int, grid_height: int) -> 'Layer':
+    def allocate(num_worlds: int, grid_width: int, grid_height: int) -> 'Layer':
         layer = Layer()
         layer.data = wp.zeros((num_worlds, grid_width * grid_height), dtype=wp.int32)
         return layer
@@ -88,7 +88,7 @@ class Positions:
     count: wp.array(dtype=wp.int32)
 
     @staticmethod
-    def create(num_worlds: int, max_count: int = 1) -> 'Positions':
+    def allocate(num_worlds: int, max_count: int = 1) -> 'Positions':
         pos = Positions()
         pos.data = wp.zeros((num_worlds, max_count, 2), dtype=wp.int32)
         pos.x = pos.data[:, :, 0]  # strided view - zero copy
@@ -103,7 +103,7 @@ class EpisodeState:
     length: wp.array(dtype=wp.int32)
 
     @staticmethod
-    def create(num_worlds: int) -> 'EpisodeState':
+    def allocate(num_worlds: int) -> 'EpisodeState':
         ep = EpisodeState()
         ep.length = wp.zeros(num_worlds, dtype=wp.int32)
         return ep
@@ -127,7 +127,7 @@ class Config:
     goals: Positions
 
     @staticmethod
-    def create(
+    def allocate(
         num_worlds: int,
         grid_width: int,
         grid_height: int,
@@ -139,9 +139,9 @@ class Config:
         config.grid_width = grid_width
         config.grid_height = grid_height
         config.max_goals = max_goals
-        config.terrain = Layer.create(num_worlds, grid_width, grid_height)
-        config.spawn = Positions.create(num_worlds)
-        config.goals = Positions.create(num_worlds, max_goals)
+        config.terrain = Layer.allocate(num_worlds, grid_width, grid_height)
+        config.spawn = Positions.allocate(num_worlds)
+        config.goals = Positions.allocate(num_worlds, max_goals)
         return config
 
 
@@ -160,14 +160,14 @@ class State:
     on_goal: wp.array(dtype=wp.int32)  # computed each step
 
     @staticmethod
-    def create(config: Config) -> 'State':
+    def allocate(config: Config) -> 'State':
         """Allocate state arrays (call reset() to initialize values)."""
         state = State()
-        state.pos = Positions.create(config.num_worlds)
-        state.episode = EpisodeState.create(config.num_worlds)
-        state.terrain = Layer.create(config.num_worlds, config.grid_width, config.grid_height)
-        state.spawn = Positions.create(config.num_worlds)
-        state.goals = Positions.create(config.num_worlds, config.max_goals)
+        state.pos = Positions.allocate(config.num_worlds)
+        state.episode = EpisodeState.allocate(config.num_worlds)
+        state.terrain = Layer.allocate(config.num_worlds, config.grid_width, config.grid_height)
+        state.spawn = Positions.allocate(config.num_worlds)
+        state.goals = Positions.allocate(config.num_worlds, config.max_goals)
         state.on_goal = wp.zeros(config.num_worlds, dtype=wp.int32)
         return state
 
@@ -183,7 +183,7 @@ class Obs:
     y: wp.array(dtype=wp.float32)
 
     @staticmethod
-    def create(config: Config) -> 'Obs':
+    def allocate(config: Config) -> 'Obs':
         obs = Obs()
         obs.x = wp.zeros(config.num_worlds, dtype=wp.float32)
         obs.y = wp.zeros(config.num_worlds, dtype=wp.float32)
@@ -198,7 +198,7 @@ class Info:
     terminal_y: wp.array(dtype=wp.int32)
 
     @staticmethod
-    def create(config: Config) -> 'Info':
+    def allocate(config: Config) -> 'Info':
         n = config.num_worlds
         info = Info()
         info.final_episode_length = wp.zeros(n, dtype=wp.int32)
@@ -213,7 +213,7 @@ class ActionMask:
     mask: wp.array2d(dtype=wp.int32)  # (num_worlds, num_actions)
 
     @staticmethod
-    def create(config: Config) -> 'ActionMask':
+    def allocate(config: Config) -> 'ActionMask':
         am = ActionMask()
         am.mask = wp.ones((config.num_worlds, NUM_ACTIONS), dtype=wp.int32)
         return am

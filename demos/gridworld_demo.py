@@ -10,7 +10,7 @@ wp.init()
 init, step = create_mdp_from_module(gridworld)
 
 # Create config with dimensions
-config = gridworld.Config.create(
+config = gridworld.Config.allocate(
     num_worlds=4,
     grid_width=8,
     grid_height=8,
@@ -98,9 +98,9 @@ print("    -> done=1 means episode just ended (obs is from new episode)")
 print("=" * 60)
 
 # Allocate output buffers
-obs_buf = gridworld.Obs.create(config)
-info_buf = gridworld.Info.create(config)
-action_mask_buf = gridworld.ActionMask.create(config)
+obs_buf = gridworld.Obs.allocate(config)
+info_buf = gridworld.Info.allocate(config)
+action_mask_buf = gridworld.ActionMask.allocate(config)
 reward_buf = wp.zeros(config.num_worlds, dtype=wp.float32)
 done_buf = wp.zeros(config.num_worlds, dtype=wp.int32)
 

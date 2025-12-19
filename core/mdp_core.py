@@ -6,7 +6,7 @@ state factory, transition, reward, termination, reset, and observation component
 
 Convention-based module discovery:
     Required functions in module:
-        - state_factory(config) -> state  (or State class with .create method)
+        - state_allocator(config) -> state  (or State class with .allocate method)
         - transition(state, action, config)
         - reward(state, reward_buf, config)
         - termination(state, done_buf, config)
@@ -22,7 +22,7 @@ from types import ModuleType
 
 
 def create_mdp(
-    state_factory,
+    state_allocator,
     transition,
     reward,
     termination,
@@ -33,7 +33,7 @@ def create_mdp(
     """Create an MDP with init and step functions by composing components.
 
     Args:
-        state_factory(config) -> state: Allocate state arrays
+        state_allocator(config) -> state: Allocate state arrays
         transition(state, action, config): Modify state based on action
         reward(state, reward_buf, config): Compute rewards from state
         termination(state, done_buf, config): Compute done flags from state
@@ -49,7 +49,7 @@ def create_mdp(
 
     def init(config):
         """Allocate state and reset all worlds."""
-        state = state_factory(config)
+        state = state_allocator(config)
         reset_flags = wp.ones(config.num_worlds, dtype=wp.int32)
         reset(reset_flags, state, config)
         return state
@@ -82,7 +82,7 @@ def create_mdp_from_module(module: ModuleType):
     """Create an MDP from a module using naming conventions.
 
     Required module attributes:
-        - state_factory(config) OR State.create(config)
+        - state_allocator(config) OR State.allocate(config)
         - transition(state, action, config)
         - reward(state, reward_buf, config)
         - termination(state, done_buf, config)
@@ -95,13 +95,13 @@ def create_mdp_from_module(module: ModuleType):
     Returns:
         (init, step) tuple
     """
-    # Get state factory - try state_factory first, then State.create
-    if hasattr(module, 'state_factory'):
-        state_factory = module.state_factory
-    elif hasattr(module, 'State') and hasattr(module.State, 'create'):
-        state_factory = module.State.create
+    # Get state factory - try state_allocator first, then State.allocate
+    if hasattr(module, 'state_allocator'):
+        state_allocator = module.state_allocator
+    elif hasattr(module, 'State') and hasattr(module.State, 'allocate'):
+        state_allocator = module.State.allocate
     else:
-        raise AttributeError(f"Module {module.__name__} must define 'state_factory' or 'State.create'")
+        raise AttributeError(f"Module {module.__name__} must define 'state_allocator' or 'State.allocate'")
 
     # Required functions
     required = ['transition', 'reward', 'termination', 'reset', 'obs']
@@ -115,7 +115,7 @@ def create_mdp_from_module(module: ModuleType):
     info_capture = getattr(module, 'info_capture', None)
 
     return create_mdp(
-        state_factory=state_factory,
+        state_allocator=state_allocator,
         transition=funcs['transition'],
         reward=funcs['reward'],
         termination=funcs['termination'],
