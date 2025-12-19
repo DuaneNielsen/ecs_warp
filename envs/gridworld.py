@@ -53,7 +53,7 @@ TERRAIN_LAVA = 2
 MAX_GOALS = 32
 
 # Maximum grid size (compile-time constant for tile operations)
-MAX_GRID_SIZE = 64
+MAX_GRID_SIZE = 1024
 
 
 # =============================================================================
