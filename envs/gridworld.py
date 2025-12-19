@@ -52,6 +52,9 @@ TERRAIN_LAVA = 2
 # Maximum goals per world (compile-time constant for tile operations)
 MAX_GOALS = 32
 
+# Maximum grid size (compile-time constant for tile operations)
+MAX_GRID_SIZE = 64
+
 
 # =============================================================================
 # Component Structs (define first so Config and State can use them)
@@ -376,12 +379,12 @@ def terminated_system(state: State, config: Config, terminated: wp.array(dtype=w
 
 
 @wp.kernel
-def reset_system(
+def reset_scalars_system(
     reset_flags: wp.array(dtype=wp.int32),
     state: State,
     config: Config,
 ):
-    """System: Reset flagged worlds by copying from config to state."""
+    """System: Reset scalar values for flagged worlds."""
     i = wp.tid()
     if reset_flags[i] != 0:
         # Reset position to spawn
@@ -393,16 +396,38 @@ def reset_system(
         state.spawn.x[i, 0] = config.spawn.x[i, 0]
         state.spawn.y[i, 0] = config.spawn.y[i, 0]
 
-        # Copy terrain from config
-        grid_size = config.grid_width * config.grid_height
-        for t in range(grid_size):
-            state.terrain.data[i, t] = config.terrain.data[i, t]
-
-        # Copy goals from config
+        # Copy goal count
         state.goals.count[i] = config.goals.count[i]
-        for g in range(config.max_goals):
-            state.goals.x[i, g] = config.goals.x[i, g]
-            state.goals.y[i, g] = config.goals.y[i, g]
+
+
+@wp.kernel
+def reset_terrain_tiled(
+    reset_flags: wp.array(dtype=wp.int32),
+    src: wp.array2d(dtype=wp.int32),
+    dst: wp.array2d(dtype=wp.int32),
+):
+    """Tiled terrain copy - one block per world."""
+    world = wp.tid()
+    if reset_flags[world] != 0:
+        data = wp.tile_load(src[world], shape=MAX_GRID_SIZE)
+        wp.tile_store(dst[world], data)
+
+
+@wp.kernel
+def reset_goals_tiled(
+    reset_flags: wp.array(dtype=wp.int32),
+    src_x: wp.array2d(dtype=wp.int32),
+    src_y: wp.array2d(dtype=wp.int32),
+    dst_x: wp.array2d(dtype=wp.int32),
+    dst_y: wp.array2d(dtype=wp.int32),
+):
+    """Tiled goals copy - one block per world."""
+    world = wp.tid()
+    if reset_flags[world] != 0:
+        gx = wp.tile_load(src_x[world], shape=MAX_GOALS)
+        gy = wp.tile_load(src_y[world], shape=MAX_GOALS)
+        wp.tile_store(dst_x[world], gx)
+        wp.tile_store(dst_y[world], gy)
 
 
 @wp.kernel
@@ -478,7 +503,18 @@ def termination(state, done_buf, config):
 
 def reset(reset_flags, state, config):
     """Reset: copy from config to state for flagged worlds."""
-    wp.launch(reset_system, dim=config.num_worlds, inputs=[reset_flags, state, config])
+    n = config.num_worlds
+    # Scalar resets (pos, episode, spawn, goal count)
+    wp.launch(reset_scalars_system, dim=n, inputs=[reset_flags, state, config])
+    # Tiled terrain copy
+    wp.launch_tiled(reset_terrain_tiled, dim=n,
+                    inputs=[reset_flags, config.terrain.data, state.terrain.data],
+                    block_dim=MAX_GRID_SIZE)
+    # Tiled goals copy
+    wp.launch_tiled(reset_goals_tiled, dim=n,
+                    inputs=[reset_flags, config.goals.x, config.goals.y,
+                            state.goals.x, state.goals.y],
+                    block_dim=MAX_GOALS)
 
 
 def obs(state, obs_buf, config):
