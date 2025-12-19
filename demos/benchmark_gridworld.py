@@ -12,10 +12,11 @@ NUM_STEPS = 1000
 WARMUP_STEPS = 100
 
 # Grid configurations: (width, height, max_goals, name)
+# MAX_GRID_SIZE=1024 limits us to 32x32 with tile ops
 CONFIGS = [
     (8, 8, 4, "small"),      # 64 cells
     (16, 16, 8, "medium"),   # 256 cells
-    (32, 32, 16, "large"),   # 1024 cells
+    (32, 32, 16, "large"),   # 1024 cells (max for tile ops)
 ]
 
 
