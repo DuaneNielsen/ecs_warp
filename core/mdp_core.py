@@ -261,7 +261,7 @@ def create_mdp(
     return init, step
 
 
-def create_mdp_from_module(module: ModuleType):
+def create_mdp_from_module(module: ModuleType, obs=None, legal_actions=None):
     """Create an MDP from a module using naming conventions.
 
     Required module attributes:
@@ -275,6 +275,11 @@ def create_mdp_from_module(module: ModuleType):
 
     Optional:
         - info_capture(done_buf, state, info, config)
+
+    Args:
+        module: Module containing MDP functions
+        obs: Override observation function (default: module.obs)
+        legal_actions: Override legal actions function (default: module.legal_actions)
 
     Automatically adds .clone() method to State and Obs if not present.
 
@@ -303,6 +308,12 @@ def create_mdp_from_module(module: ModuleType):
         if not hasattr(module, name):
             raise AttributeError(f"Module {module.__name__} must define '{name}'")
         funcs[name] = getattr(module, name)
+
+    # Apply overrides
+    if obs is not None:
+        funcs['obs'] = obs
+    if legal_actions is not None:
+        funcs['legal_actions'] = legal_actions
 
     # Optional info_capture
     info_capture = getattr(module, 'info_capture', None)
