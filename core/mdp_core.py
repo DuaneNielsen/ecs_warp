@@ -70,6 +70,69 @@ def copy_state_fields(src, dst, struct_type):
         setattr(dst, field, getattr(src, field))
 
 
+def get_spec(struct_class, config, backend='numpy'):
+    """Get shape/dtype spec by introspecting an allocated struct.
+
+    Args:
+        struct_class: A wp.struct class with .allocate(config) method
+        config: Config to pass to allocate
+        backend: 'numpy', 'jax', or 'torch' for dtype conversion
+
+    Returns:
+        Dict mapping field names to {'shape': tuple, 'dtype': dtype}
+        Shape excludes the batch (num_worlds) dimension.
+
+    Example:
+        spec = get_spec(gridworld.Obs, config)
+        # {'x': {'shape': (), 'dtype': numpy.int32},
+        #  'y': {'shape': (), 'dtype': numpy.int32}}
+
+        spec = get_spec(gridworld.Obs, config, backend='torch')
+        # {'x': {'shape': (), 'dtype': torch.int32}, ...}
+    """
+    dtype_fn = {
+        'numpy': wp.dtype_to_numpy,
+        'jax': wp.dtype_to_jax,
+        'torch': wp.dtype_to_torch,
+    }[backend]
+
+    instance = struct_class.allocate(config)
+    spec = {}
+
+    for field in struct_class.__annotations__:
+        value = getattr(instance, field)
+        if hasattr(value, 'numpy'):  # wp.array
+            np_arr = value.numpy()
+            # Drop first dimension (num_worlds batch dim)
+            shape = np_arr.shape[1:] if np_arr.ndim > 1 else ()
+            spec[field] = {
+                'shape': shape,
+                'dtype': dtype_fn(value.dtype) if hasattr(value, 'dtype') else np_arr.dtype,
+            }
+        elif hasattr(value, '_cls'):  # Nested struct
+            nested_spec = _get_nested_spec(value, value._cls, dtype_fn)
+            spec[field] = {'nested': nested_spec}
+
+    return spec
+
+
+def _get_nested_spec(instance, struct_class, dtype_fn):
+    """Get spec for nested struct fields."""
+    spec = {}
+    for field in struct_class.__annotations__:
+        value = getattr(instance, field)
+        if hasattr(value, 'numpy'):
+            np_arr = value.numpy()
+            shape = np_arr.shape[1:] if np_arr.ndim > 1 else ()
+            spec[field] = {
+                'shape': shape,
+                'dtype': dtype_fn(value.dtype) if hasattr(value, 'dtype') else np_arr.dtype,
+            }
+        elif hasattr(value, '_cls'):
+            spec[field] = {'nested': _get_nested_spec(value, value._cls, dtype_fn)}
+    return spec
+
+
 def _clone_struct_instance(instance, struct_class):
     """Recursively clone a wp.struct instance."""
     new_instance = struct_class()

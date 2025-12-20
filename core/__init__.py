@@ -71,6 +71,7 @@ from .mdp_core import (
     extend_struct,
     copy_state_fields,
     add_clone_method,
+    get_spec,
 )
 from .mdp_wrappers import (
     time_limit,
@@ -119,6 +120,7 @@ __all__ = [
     "extend_struct",
     "copy_state_fields",
     "add_clone_method",
+    "get_spec",
     # MDP Wrappers
     "time_limit",
 ]
