@@ -74,11 +74,12 @@ Simulation runs without rendering. Rendering is optional visualization layer.
 Each MDP component is an independent stateless function:
 
 ```
-transition(state, action, config)     # S x A -> S'
-reward(state, reward_buf, config)     # S -> R
-termination(state, done_buf, config)  # S -> {0,1}
-obs(state, obs_buf, config)           # S -> O
-reset(flags, state, config)           # Reset flagged worlds
+transition(state, action, config)         # S x A -> S'
+reward(state, reward_buf, config)         # S -> R
+termination(state, done_buf, config)      # S -> {0,1}
+obs(state, obs_buf, config)               # S -> O
+legal_actions(state, action_mask, config) # S -> valid actions
+reset(flags, state, config)               # Reset flagged worlds
 ```
 
 Compose via `create_mdp_from_module`:
@@ -93,3 +94,25 @@ Wrap to extend behavior:
 wrapped = time_limit(gridworld, max_steps=1000)
 init, step = create_mdp_from_module(wrapped)
 ```
+
+### 6. Actions and Legal Action Masks
+
+Actions are always arrays. The `legal_actions` function computes valid actions from state.
+
+**Discrete actions**: `int32` array, one-hot mask
+```python
+# action_mask: (num_worlds, num_actions) int32
+# Values: 1 = legal, 0 = illegal
+[[1, 0, 1, 1]]  # action 1 is blocked
+```
+
+**Continuous actions**: `float32` array, all ones
+```python
+# action_mask: (num_worlds, action_dim) float32
+# Values: all 1.0, meaning [-1, 1] valid for each dimension
+[[1.0, 1.0, 1.0]]  # 3D continuous action, all dims valid
+```
+
+The dtype encodes the action type:
+- `int32` → discrete (mask is 0/1)
+- `float32` → continuous (always [-1, 1], environment scales internally)
