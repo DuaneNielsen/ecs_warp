@@ -15,10 +15,127 @@ Convention-based module discovery:
 
     Optional:
         - info_capture(done_buf, state, info, config)
+
+Wrapper utilities:
+    - extend_struct(base_struct, **extra_fields) -> extended struct
+    - copy_state_fields(src, dst, struct_type) -> copy fields between structs
 """
 
 import warp as wp
 from types import ModuleType
+
+
+# =============================================================================
+# Struct Extension Utilities
+# =============================================================================
+
+def extend_struct(base_struct, **extra_fields):
+    """Dynamically extend a wp.struct with additional fields.
+
+    Automatically adds a .clone() method to the extended struct.
+
+    Args:
+        base_struct: The base wp.struct class to extend
+        **extra_fields: Additional fields to add (name=wp.array(...))
+
+    Returns:
+        A new wp.struct class with all base fields plus extra fields
+
+    Example:
+        ExtendedState = extend_struct(
+            gridworld.State,
+            step_count=wp.array(dtype=wp.int32),
+            episode_return=wp.array(dtype=wp.float32),
+        )
+        state_copy = state.clone()  # Works automatically
+    """
+    fields = dict(base_struct.__annotations__)
+    fields.update(extra_fields)
+    name = f'{base_struct.__name__}Extended'
+    NewStruct = type(name, (), {'__annotations__': fields})
+    NewStruct = wp.struct(NewStruct)
+    add_clone_method(NewStruct)
+    return NewStruct
+
+
+def copy_state_fields(src, dst, struct_type):
+    """Copy all fields from src struct to dst struct.
+
+    Args:
+        src: Source struct instance
+        dst: Destination struct instance
+        struct_type: The struct class (to get field names)
+    """
+    for field in struct_type.__annotations__:
+        setattr(dst, field, getattr(src, field))
+
+
+def _clone_struct_instance(instance, struct_class):
+    """Recursively clone a wp.struct instance."""
+    new_instance = struct_class()
+    for field in struct_class.__annotations__:
+        value = getattr(instance, field)
+        if hasattr(value, 'numpy'):  # It's a wp.array
+            setattr(new_instance, field, wp.clone(value))
+        elif hasattr(value, '_cls'):  # Nested wp.struct instance
+            nested_struct_class = value._cls
+            nested_clone = _clone_struct_instance(value, nested_struct_class)
+            setattr(new_instance, field, nested_clone)
+        else:
+            setattr(new_instance, field, value)
+    return new_instance
+
+
+def add_clone_method(struct_class):
+    """Add a .clone() method to a wp.struct class.
+
+    The clone method deep copies all wp.array fields.
+
+    Args:
+        struct_class: A wp.struct class to add .clone() to
+
+    Returns:
+        The same struct_class (for chaining)
+
+    Usage:
+        @wp.struct
+        class State:
+            pos: wp.array(dtype=wp.vec2i)
+            vel: wp.array(dtype=wp.vec2i)
+
+        add_clone_method(State)
+
+        state = State.allocate(config)
+        state_copy = state.clone()
+    """
+    def clone(self):
+        """Create a deep copy of this struct with all arrays cloned."""
+        new_instance = struct_class()
+        for field in struct_class.__annotations__:
+            value = getattr(self, field)
+            if hasattr(value, 'numpy'):  # It's a wp.array
+                setattr(new_instance, field, wp.clone(value))
+            elif hasattr(value, '_cls'):  # Nested wp.struct instance
+                # Recursively clone nested struct
+                nested_struct_class = value._cls
+                nested_clone = _clone_struct_instance(value, nested_struct_class)
+                setattr(new_instance, field, nested_clone)
+            elif hasattr(value, 'clone'):  # Has explicit clone method
+                setattr(new_instance, field, value.clone())
+            else:
+                setattr(new_instance, field, value)
+        return new_instance
+
+    # Warp structs: the decorator returns a Struct object, not the class.
+    # Instances are of a different class (NewStructInstance).
+    # We need to add the method to the instance class.
+    dummy_instance = struct_class()
+    instance_class = dummy_instance.__class__
+    instance_class.clone = clone
+
+    # Also add to struct_class for hasattr checks
+    struct_class.clone = clone
+    return struct_class
 
 
 def create_mdp(
@@ -92,9 +209,18 @@ def create_mdp_from_module(module: ModuleType):
     Optional:
         - info_capture(done_buf, state, info, config)
 
+    Automatically adds .clone() method to State and Obs if not present.
+
     Returns:
         (init, step) tuple
     """
+    # Add clone method to structs if not already present
+    for struct_name in ['State', 'Obs', 'Info']:
+        if hasattr(module, struct_name):
+            struct_class = getattr(module, struct_name)
+            if not hasattr(struct_class, 'clone'):
+                add_clone_method(struct_class)
+
     # Get state factory - try state_allocator first, then State.allocate
     if hasattr(module, 'state_allocator'):
         state_allocator = module.state_allocator

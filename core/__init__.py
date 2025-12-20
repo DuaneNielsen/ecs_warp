@@ -38,8 +38,15 @@ Usage:
 
 from .component import ComponentType
 from .archetype import Archetype, ArchetypeStorage
-from .system import system
-from .world import World, VisualUpdateHook
+from .system import (
+    system,
+    megakernel,
+    get_system_info,
+    get_megakernel_info,
+    is_system,
+    is_megakernel,
+)
+from .world import World, VisualUpdateHook, BoundKernel
 from .asset import (
     AssetType,
     Asset,
@@ -58,6 +65,16 @@ from .coords import (
     physics_to_transform,
     scale_physics_to_render,
 )
+from .mdp_core import (
+    create_mdp,
+    create_mdp_from_module,
+    extend_struct,
+    copy_state_fields,
+    add_clone_method,
+)
+from .mdp_wrappers import (
+    time_limit,
+)
 
 __all__ = [
     # Components
@@ -67,9 +84,15 @@ __all__ = [
     "ArchetypeStorage",
     # Systems
     "system",
+    "megakernel",
+    "get_system_info",
+    "get_megakernel_info",
+    "is_system",
+    "is_megakernel",
     # World
     "World",
     "VisualUpdateHook",
+    "BoundKernel",
     # Environment (RL interface)
     "Environment",
     "ObservationSpec",
@@ -90,4 +113,12 @@ __all__ = [
     "physics_to_render_2d",
     "physics_to_transform",
     "scale_physics_to_render",
+    # MDP Core
+    "create_mdp",
+    "create_mdp_from_module",
+    "extend_struct",
+    "copy_state_fields",
+    "add_clone_method",
+    # MDP Wrappers
+    "time_limit",
 ]

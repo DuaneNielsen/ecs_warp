@@ -1,0 +1,95 @@
+# ECS Warp
+
+GPU-accelerated environments for reinforcement learning using NVIDIA Warp.
+
+## DESIGN PRINCIPLES
+
+### 1. Stateless, Clean Separation Between Data and Functions
+
+State is pure data (wp.struct of arrays). Functions are stateless transforms:
+
+```python
+@wp.struct
+class State:
+    pos: wp.array(dtype=wp.vec2i)
+    terrain: wp.array(dtype=wp.int32)
+
+def transition(state, action, config):
+    wp.launch(move_kernel, ...)  # Modifies state in place
+
+def reward(state, reward_buf, config):
+    wp.launch(reward_kernel, ...)  # Pure function of state
+```
+
+No hidden state. No side effects beyond explicit outputs.
+
+### 2. In-Place Updates, Minimal Memory Footprint
+
+Memory is allocated once at init. All operations modify state in place:
+
+```python
+state = init(config)           # Allocate once
+for _ in range(1000):
+    step(state, action, ...)   # Mutates state in place
+```
+
+If you need history, clone before stepping:
+
+```python
+state_copy = state.clone()     # Deep copy - user's responsibility
+step(state, action, ...)       # Only mutates original
+```
+
+Clone is automatically added to State, Obs, and Info structs. It deep-copies all arrays, including nested structs.
+
+### 3. ECS Design with SoA Data Layout
+
+Structure of Arrays (SoA) with world dimension first:
+
+```
+# Array shapes: (num_worlds, ...)
+state.pos       # (num_worlds,) of vec2i
+state.terrain   # (num_worlds, grid_size) of int32
+state.goals     # (num_worlds, max_goals) of vec2i
+```
+
+Enables coalesced GPU memory access across parallel worlds.
+
+### 4. Rendering is a Separate Concern
+
+Rendering is decoupled from simulation. Can be based on state or observations:
+
+```python
+# Option A: Render from state (full fidelity)
+render(state, config)
+
+# Option B: Render from observations (agent's view)
+render_obs(obs_buf, config)
+```
+
+Simulation runs without rendering. Rendering is optional visualization layer.
+
+### 5. MDP Functions are Separate, Stateless Concerns
+
+Each MDP component is an independent stateless function:
+
+```
+transition(state, action, config)     # S x A -> S'
+reward(state, reward_buf, config)     # S -> R
+termination(state, done_buf, config)  # S -> {0,1}
+obs(state, obs_buf, config)           # S -> O
+reset(flags, state, config)           # Reset flagged worlds
+```
+
+Compose via `create_mdp_from_module`:
+
+```python
+init, step = create_mdp_from_module(gridworld)
+```
+
+Wrap to extend behavior:
+
+```python
+wrapped = time_limit(gridworld, max_steps=1000)
+init, step = create_mdp_from_module(wrapped)
+```
