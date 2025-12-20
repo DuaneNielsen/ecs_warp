@@ -120,6 +120,7 @@ def time_limit(base_module, max_steps: int = 1000):
         termination=termination,
         reset=reset,
         obs=base_module.obs,
+        legal_actions=base_module.legal_actions,
         # Pass through optional info_capture if present
         **({"info_capture": base_module.info_capture}
            if hasattr(base_module, "info_capture") else {}),

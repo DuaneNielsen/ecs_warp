@@ -219,6 +219,40 @@ class ActionMask:
         return am
 
 
+# Image observation channels
+IMG_CHANNEL_WALLS = 0
+IMG_CHANNEL_AGENT = 1
+IMG_CHANNEL_GOALS = 2
+IMG_CHANNEL_LAVA = 3
+NUM_IMG_CHANNELS = 4
+
+
+@wp.struct
+class ImageObs:
+    """Multi-channel image observation.
+
+    Shape: (num_worlds, num_channels, grid_height, grid_width)
+    Channels: 0=walls, 1=agent, 2=goals, 3=lava
+    Values: 0 or 1 (binary)
+    """
+    data: wp.array(dtype=wp.int32)  # Flattened: (num_worlds * num_channels * H * W)
+    num_worlds: int
+    num_channels: int
+    height: int
+    width: int
+
+    @staticmethod
+    def allocate(config: Config) -> 'ImageObs':
+        obs = ImageObs()
+        obs.num_worlds = config.num_worlds
+        obs.num_channels = NUM_IMG_CHANNELS
+        obs.height = config.grid_height
+        obs.width = config.grid_width
+        size = config.num_worlds * NUM_IMG_CHANNELS * config.grid_height * config.grid_width
+        obs.data = wp.zeros(size, dtype=wp.int32)
+        return obs
+
+
 # =============================================================================
 # ECS Systems (kernels)
 # =============================================================================
@@ -335,6 +369,61 @@ def obs_system(state: State, config: Config, obs: Obs):
     i = wp.tid()
     obs.x[i] = wp.float32(state.pos.x[i, 0]) / wp.float32(config.grid_width - 1)
     obs.y[i] = wp.float32(state.pos.y[i, 0]) / wp.float32(config.grid_height - 1)
+
+
+@wp.kernel
+def image_obs_system(
+    state: State,
+    config: Config,
+    obs_data: wp.array(dtype=wp.int32),
+):
+    """System: Generate multi-channel image observation.
+
+    2D kernel: (num_worlds, grid_cells)
+    Channels: 0=walls, 1=agent, 2=goals, 3=lava
+    """
+    world, cell = wp.tid()
+
+    W = config.grid_width
+    H = config.grid_height
+    C = 4  # num channels
+
+    # Cell coords
+    x = cell % W
+    y = cell // W
+
+    # Base index for this world in flattened (N, C, H, W) layout
+    world_stride = C * H * W
+    channel_stride = H * W
+
+    # Get terrain at this cell
+    terrain_val = state.terrain.data[world, cell]
+
+    # Channel 0: Walls
+    walls_idx = world * world_stride + IMG_CHANNEL_WALLS * channel_stride + cell
+    obs_data[walls_idx] = wp.where(terrain_val == TERRAIN_WALL, 1, 0)
+
+    # Channel 1: Agent (1 if agent is at this cell)
+    agent_x = state.pos.x[world, 0]
+    agent_y = state.pos.y[world, 0]
+    agent_idx = world * world_stride + IMG_CHANNEL_AGENT * channel_stride + cell
+    obs_data[agent_idx] = wp.where((x == agent_x) and (y == agent_y), 1, 0)
+
+    # Channel 2: Goals (1 if any goal is at this cell)
+    goals_idx = world * world_stride + IMG_CHANNEL_GOALS * channel_stride + cell
+    is_goal = int(0)  # Dynamic variable for loop mutation
+    goal_count = state.goals.count[world]
+    for g in range(MAX_GOALS):
+        if g < goal_count:
+            gx = state.goals.x[world, g]
+            gy = state.goals.y[world, g]
+            if x == gx and y == gy:
+                is_goal = 1
+    obs_data[goals_idx] = is_goal
+
+    # Channel 3: Lava
+    lava_idx = world * world_stride + IMG_CHANNEL_LAVA * channel_stride + cell
+    obs_data[lava_idx] = wp.where(terrain_val == TERRAIN_LAVA, 1, 0)
 
 
 @wp.kernel
@@ -522,8 +611,15 @@ def obs(state, obs_buf, config):
     wp.launch(obs_system, dim=config.num_worlds, inputs=[state, config, obs_buf])
 
 
-def action_mask(state, action_mask_buf, config):
-    """Action mask: 1 = legal, 0 = blocked by wall or bounds."""
+def image_obs(state, obs_buf: ImageObs, config):
+    """Observation: multi-channel image (walls, agent, goals, lava)."""
+    n = config.num_worlds
+    grid_size = config.grid_width * config.grid_height
+    wp.launch(image_obs_system, dim=(n, grid_size), inputs=[state, config, obs_buf.data])
+
+
+def legal_actions(state, action_mask_buf, config):
+    """Legal actions: 1 = legal, 0 = blocked by wall or bounds."""
     wp.launch(action_mask_system, dim=config.num_worlds,
               inputs=[state, config, action_mask_buf, ACTION_DELTA])
 

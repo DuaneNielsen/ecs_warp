@@ -208,6 +208,7 @@ def create_mdp(
     termination,
     reset,
     obs,
+    legal_actions,
     info_capture=None,
 ):
     """Create an MDP with init and step functions by composing components.
@@ -219,12 +220,13 @@ def create_mdp(
         termination(state, done_buf, config): Compute done flags from state
         reset(reset_flags, state, config): Reset flagged worlds from config
         obs(state, obs_buf, config): Compute observations from state
+        legal_actions(state, action_mask, config): Compute legal action mask from state
         info_capture(done_buf, state, info, config): Optional - capture info before reset
 
     Returns:
         (init, step) tuple:
             init(config) -> state: Allocate and reset all worlds
-            step(state, action, config, obs_buf, reward_buf, done_buf, info=None) -> state
+            step(state, action, config, obs_buf, action_mask, reward_buf, done_buf, info=None) -> state
     """
 
     def init(config):
@@ -234,7 +236,7 @@ def create_mdp(
         reset(reset_flags, state, config)
         return state
 
-    def step(state, action, config, obs_buf, reward_buf, done_buf, info=None):
+    def step(state, action, config, obs_buf, action_mask, reward_buf, done_buf, info=None):
         """Execute one MDP step with auto-reset."""
         # 1. Transition (modifies state)
         transition(state, action, config)
@@ -250,8 +252,9 @@ def create_mdp(
         # 4. Reset terminated worlds
         reset(done_buf, state, config)
 
-        # 5. Compute observations (from post-reset state)
+        # 5. Compute observations and legal actions (from post-reset state)
         obs(state, obs_buf, config)
+        legal_actions(state, action_mask, config)
 
         return state
 
@@ -268,6 +271,7 @@ def create_mdp_from_module(module: ModuleType):
         - termination(state, done_buf, config)
         - reset(reset_flags, state, config)
         - obs(state, obs_buf, config)
+        - legal_actions(state, action_mask, config)
 
     Optional:
         - info_capture(done_buf, state, info, config)
@@ -293,7 +297,7 @@ def create_mdp_from_module(module: ModuleType):
         raise AttributeError(f"Module {module.__name__} must define 'state_allocator' or 'State.allocate'")
 
     # Required functions
-    required = ['transition', 'reward', 'termination', 'reset', 'obs']
+    required = ['transition', 'reward', 'termination', 'reset', 'obs', 'legal_actions']
     funcs = {}
     for name in required:
         if not hasattr(module, name):
@@ -310,5 +314,6 @@ def create_mdp_from_module(module: ModuleType):
         termination=funcs['termination'],
         reset=funcs['reset'],
         obs=funcs['obs'],
+        legal_actions=funcs['legal_actions'],
         info_capture=info_capture,
     )
