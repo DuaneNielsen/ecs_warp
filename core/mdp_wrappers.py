@@ -8,14 +8,14 @@ Wrappers extend MDP modules by:
 
 Usage:
     from envs import gridworld
-    from core.mdp_wrappers import time_limit
+    from core.mdp_wrappers import time_limit, log_episodes
     from core.mdp_core import create_mdp_from_module
 
     wrapped = time_limit(gridworld, max_steps=1000)
     init, step = create_mdp_from_module(wrapped)
 
 Wrappers compose:
-    wrapped = time_limit(episode_stats(gridworld), max_steps=1000)
+    wrapped = log_episodes(time_limit(gridworld, max_steps=1000))
 """
 
 import warp as wp
@@ -122,6 +122,136 @@ def time_limit(base_module, max_steps: int = 1000):
         obs=base_module.obs,
         legal_actions=base_module.legal_actions,
         # Pass through optional info_capture if present
+        **({"info_capture": base_module.info_capture}
+           if hasattr(base_module, "info_capture") else {}),
+    )
+
+
+# =============================================================================
+# LogEpisodes Wrapper
+# =============================================================================
+
+@wp.kernel
+def _update_episode_stats(
+    reward: wp.array(dtype=wp.float32),
+    done: wp.array(dtype=wp.int32),
+    episode_return: wp.array(dtype=wp.float32),
+    episode_length: wp.array(dtype=wp.int32),
+    returned_episode_return: wp.array(dtype=wp.float32),
+    returned_episode_length: wp.array(dtype=wp.int32),
+):
+    """Update episode statistics after each step."""
+    i = wp.tid()
+
+    # Accumulate return and length
+    episode_return[i] = episode_return[i] + reward[i]
+    episode_length[i] = episode_length[i] + 1
+
+    # If done, save to returned stats
+    if done[i] != 0:
+        returned_episode_return[i] = episode_return[i]
+        returned_episode_length[i] = episode_length[i]
+
+
+@wp.kernel
+def _reset_episode_stats(
+    reset_flags: wp.array(dtype=wp.int32),
+    episode_return: wp.array(dtype=wp.float32),
+    episode_length: wp.array(dtype=wp.int32),
+):
+    """Reset episode stats for flagged worlds."""
+    i = wp.tid()
+    if reset_flags[i] != 0:
+        episode_return[i] = 0.0
+        episode_length[i] = 0
+
+
+def log_episodes(base_module):
+    """Wrap an MDP module to track episode returns and lengths.
+
+    Adds episode tracking to state, compatible with PureJaxRL's LogWrapper pattern.
+    The returned_episode_* fields persist the last completed episode's stats
+    until a new episode completes.
+
+    Args:
+        base_module: The base MDP module to wrap
+
+    Returns:
+        A synthetic module with episode tracking
+
+    State extension:
+        .episode_return: wp.array(dtype=wp.float32) - cumulative return this episode
+        .episode_length: wp.array(dtype=wp.int32) - steps this episode
+        .returned_episode_return: wp.array(dtype=wp.float32) - last completed episode return
+        .returned_episode_length: wp.array(dtype=wp.int32) - last completed episode length
+    """
+    # Extend state struct with episode tracking
+    ExtendedState = extend_struct(
+        base_module.State,
+        episode_return=wp.array(dtype=wp.float32),
+        episode_length=wp.array(dtype=wp.int32),
+        returned_episode_return=wp.array(dtype=wp.float32),
+        returned_episode_length=wp.array(dtype=wp.int32),
+    )
+
+    base_allocate = base_module.State.allocate
+
+    def extended_allocate(config):
+        base_state = base_allocate(config)
+        ext_state = ExtendedState()
+        copy_state_fields(base_state, ext_state, base_module.State)
+        ext_state.episode_return = wp.zeros(config.num_worlds, dtype=wp.float32)
+        ext_state.episode_length = wp.zeros(config.num_worlds, dtype=wp.int32)
+        ext_state.returned_episode_return = wp.zeros(config.num_worlds, dtype=wp.float32)
+        ext_state.returned_episode_length = wp.zeros(config.num_worlds, dtype=wp.int32)
+        return ext_state
+
+    ExtendedState.allocate = staticmethod(extended_allocate)
+
+    # Store reward buffer reference for use in custom info_capture
+    _reward_buf = [None]
+    _done_buf = [None]
+
+    # Wrap reward to capture buffer reference and update stats
+    def reward(state, reward_buf, config):
+        _reward_buf[0] = reward_buf
+        base_module.reward(state, reward_buf, config)
+
+    # Wrap termination to capture done buffer and update stats
+    def termination(state, done_buf, config):
+        _done_buf[0] = done_buf
+        base_module.termination(state, done_buf, config)
+        # Update episode stats after reward and done are computed
+        wp.launch(
+            _update_episode_stats,
+            dim=config.num_worlds,
+            inputs=[
+                _reward_buf[0], done_buf,
+                state.episode_return, state.episode_length,
+                state.returned_episode_return, state.returned_episode_length,
+            ],
+        )
+
+    # Wrap reset to clear episode stats
+    def reset(reset_flags, state, config):
+        base_module.reset(reset_flags, state, config)
+        wp.launch(
+            _reset_episode_stats,
+            dim=config.num_worlds,
+            inputs=[reset_flags, state.episode_return, state.episode_length],
+        )
+
+    return SimpleNamespace(
+        __name__=f'{base_module.__name__}+LogEpisodes',
+        State=ExtendedState,
+        Config=base_module.Config,
+        Obs=base_module.Obs,
+        transition=base_module.transition,
+        reward=reward,
+        termination=termination,
+        reset=reset,
+        obs=base_module.obs,
+        legal_actions=base_module.legal_actions,
         **({"info_capture": base_module.info_capture}
            if hasattr(base_module, "info_capture") else {}),
     )

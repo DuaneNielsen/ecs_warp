@@ -1,12 +1,12 @@
 """PPO with native Warp interface.
 
 Uses io_callback + jax.lax.scan for both trajectory collection and training loop.
-No dependency on WarpEnvWrapper or LogWrapper.
+Uses native log_episodes wrapper for episode tracking.
 
 Key patterns:
 - Warp state held in closure (not passed through JAX)
 - io_callback wraps Warp step to prevent JAX tracing
-- Episode tracking mimics LogWrapper (persists last completed return per-env)
+- log_episodes wrapper tracks episode returns/lengths natively in Warp
 """
 import jax
 import jax.numpy as jnp
@@ -20,6 +20,8 @@ from flax.training.train_state import TrainState
 import distrax
 
 from registry import make, MDPSpec
+from core.mdp_wrappers import log_episodes
+from core.mdp_core import create_mdp_from_module
 
 
 class ActorCritic(nn.Module):
@@ -66,29 +68,26 @@ def make_train(config):
     )
 
     # ==========================================================================
-    # Native Warp MDP setup (no wrapper)
+    # Native Warp MDP setup with log_episodes wrapper
     # ==========================================================================
     mdp = make(config["ENV_NAME"], num_envs=config["NUM_ENVS"])
     num_envs = mdp.num_envs
     obs_dim = mdp.obs_dim
     num_actions = mdp.num_actions
 
-    # Allocate persistent Warp buffers
-    obs_buf = mdp.module.Obs.allocate(mdp.config)
+    # Wrap module with log_episodes for episode tracking
+    wrapped_module = log_episodes(mdp.module)
+    init_fn, step_fn = create_mdp_from_module(wrapped_module)
+
+    # Allocate persistent Warp buffers (using wrapped module's types)
+    obs_buf = wrapped_module.Obs.allocate(mdp.config)
     action_mask_buf = mdp.module.ActionMask.allocate(mdp.config)
     reward_buf = wp.zeros(num_envs, dtype=wp.float32)
     done_buf = wp.zeros(num_envs, dtype=wp.int32)
     info_buf = mdp.module.Info.allocate(mdp.config)
-    action_buf = wp.zeros(num_envs, dtype=wp.int32)
 
-    # Mutable state in closure
+    # Mutable state in closure (will have episode tracking fields from wrapper)
     warp_state = [None]
-
-    # Episode tracking (like LogWrapper)
-    episode_returns = np.zeros(num_envs, dtype=np.float32)
-    episode_lengths = np.zeros(num_envs, dtype=np.int32)
-    # Persists last completed return per-env (like LogWrapper)
-    returned_episode_returns = np.zeros(num_envs, dtype=np.float32)
 
     # ==========================================================================
     # Native Warp step via io_callback
@@ -96,61 +95,30 @@ def make_train(config):
 
     def warp_reset_impl():
         """Reset and return initial obs."""
-        nonlocal episode_returns, episode_lengths, returned_episode_returns
-        warp_state[0] = mdp.init(mdp.config)
-        mdp.module.obs(warp_state[0], obs_buf, mdp.config)
+        warp_state[0] = init_fn(mdp.config)
+        wrapped_module.obs(warp_state[0], obs_buf, mdp.config)
         wp.synchronize()
-
-        obs_x = np.array(obs_buf.x.numpy(), dtype=np.float32)
-        obs_y = np.array(obs_buf.y.numpy(), dtype=np.float32)
-        obs = np.stack([obs_x, obs_y], axis=-1)
-
-        episode_returns = np.zeros(num_envs, dtype=np.float32)
-        episode_lengths = np.zeros(num_envs, dtype=np.int32)
-        returned_episode_returns = np.zeros(num_envs, dtype=np.float32)
-
-        return obs
+        return np.stack([obs_buf.x.numpy(), obs_buf.y.numpy()], axis=-1)
 
     def warp_step_impl(action):
-        """Step and return (obs, reward, done, info)."""
-        nonlocal episode_returns, episode_lengths, returned_episode_returns
+        """Step and return (obs, reward, done, returned_episode_returns)."""
+        # Create action array on GPU directly from numpy
+        action_wp = wp.array(np.asarray(action, dtype=np.int32), dtype=wp.int32)
 
-        # Copy action to GPU
-        action_np = np.asarray(action, dtype=np.int32)
-        wp.copy(action_buf, wp.array(action_np, dtype=wp.int32))
-
-        # Step MDP
-        warp_state[0] = mdp.step(
-            warp_state[0], action_buf, mdp.config,
+        # Step MDP (log_episodes wrapper handles episode tracking)
+        warp_state[0] = step_fn(
+            warp_state[0], action_wp, mdp.config,
             obs_buf, action_mask_buf, reward_buf, done_buf, info_buf
         )
         wp.synchronize()
 
-        # Get outputs as numpy (will be converted to JAX by io_callback)
-        obs_x = np.array(obs_buf.x.numpy(), dtype=np.float32)
-        obs_y = np.array(obs_buf.y.numpy(), dtype=np.float32)
-        obs = np.stack([obs_x, obs_y], axis=-1)
-        reward = np.array(reward_buf.numpy(), dtype=np.float32)
-        done = np.array(done_buf.numpy(), dtype=np.float32)
+        # Get outputs - .numpy() returns numpy array, no need for np.array() wrapper
+        obs = np.stack([obs_buf.x.numpy(), obs_buf.y.numpy()], axis=-1)
+        reward = reward_buf.numpy()
+        done = done_buf.numpy().astype(np.float32)
+        returned_returns = warp_state[0].returned_episode_return.numpy()
 
-        # Update episode tracking
-        episode_returns += reward
-        episode_lengths += 1
-
-        # Update returned_episode_returns (like LogWrapper):
-        # - Keep previous value if not done
-        # - Update to new_episode_return if done
-        done_mask = done > 0
-        returned_episode_returns = np.where(
-            done_mask, episode_returns, returned_episode_returns
-        ).astype(np.float32)
-
-        # Reset tracking for done episodes
-        episode_returns = np.where(done_mask, 0.0, episode_returns).astype(np.float32)
-        episode_lengths = np.where(done_mask, 0, episode_lengths).astype(np.int32)
-
-        # Return the persistent returned_episode_returns (for logging)
-        return obs, reward, done, returned_episode_returns.copy()
+        return obs, reward, done, returned_returns
 
     def env_reset():
         return io_callback(
