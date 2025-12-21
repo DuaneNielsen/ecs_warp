@@ -14,7 +14,7 @@ from flax.training.train_state import TrainState
 import distrax
 
 from registry import make, MDPSpec
-from envs.jax_wrapper import WarpEnvWrapper, LogWrapper
+from core.jax_wrapper import WarpEnvWrapper, LogWrapper
 
 
 # =============================================================================
