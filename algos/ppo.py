@@ -1,55 +1,26 @@
-"""PPO implementation for Warp MDPs.
+"""PPO with native Warp interface.
 
-Shows how to adapt Warp MDPs to the Gymnax interface used by PureJaxRL.
-Uses Python loops for env interaction (Warp) and jitted functions for network updates (JAX).
+Uses io_callback + jax.lax.scan for both trajectory collection and training loop.
+No dependency on WarpEnvWrapper or LogWrapper.
+
+Key patterns:
+- Warp state held in closure (not passed through JAX)
+- io_callback wraps Warp step to prevent JAX tracing
+- Episode tracking mimics LogWrapper (persists last completed return per-env)
 """
 import jax
 import jax.numpy as jnp
 import flax.linen as nn
 import numpy as np
 import optax
+import warp as wp
+from jax.experimental import io_callback
 from flax.linen.initializers import constant, orthogonal
-from typing import Sequence, NamedTuple, Any
 from flax.training.train_state import TrainState
 import distrax
 
 from registry import make, MDPSpec
-from core.jax_wrapper import WarpEnvWrapper, LogWrapper
 
-
-# =============================================================================
-# Warp MDP -> Gymnax Adapter
-# =============================================================================
-
-def wrap_mdp_for_ppo(mdp: MDPSpec) -> tuple:
-    """Wrap a Warp MDPSpec for use with PPO.
-
-    Args:
-        mdp: MDPSpec from registry.make()
-
-    Returns:
-        (env, env_params) tuple compatible with Gymnax/PureJaxRL
-    """
-    # Step 1: Wrap with WarpEnvWrapper for JAX compatibility
-    env = WarpEnvWrapper(
-        mdp_module=mdp.module,
-        config=mdp.config,
-        obs_dim=mdp.obs_dim,
-        num_actions=mdp.num_actions,
-    )
-
-    # Step 2: Wrap with LogWrapper for episode tracking
-    env = LogWrapper(env)
-
-    # env_params not used by Warp envs (config is baked in)
-    env_params = None
-
-    return env, env_params
-
-
-# =============================================================================
-# Network
-# =============================================================================
 
 class ActorCritic(nn.Module):
     action_dim: int
@@ -89,40 +60,129 @@ class ActorCritic(nn.Module):
         return pi, jnp.squeeze(critic, axis=-1)
 
 
-# =============================================================================
-# Training
-# =============================================================================
-
 def make_train(config):
     num_updates = int(
         config["TOTAL_TIMESTEPS"] // config["NUM_STEPS"] // config["NUM_ENVS"]
     )
-    minibatch_size = int(
-        config["NUM_ENVS"] * config["NUM_STEPS"] // config["NUM_MINIBATCHES"]
-    )
 
     # ==========================================================================
-    # Create environment from registry and wrap for Gymnax compatibility
+    # Native Warp MDP setup (no wrapper)
     # ==========================================================================
     mdp = make(config["ENV_NAME"], num_envs=config["NUM_ENVS"])
-    env, env_params = wrap_mdp_for_ppo(mdp)
+    num_envs = mdp.num_envs
+    obs_dim = mdp.obs_dim
+    num_actions = mdp.num_actions
+
+    # Allocate persistent Warp buffers
+    obs_buf = mdp.module.Obs.allocate(mdp.config)
+    action_mask_buf = mdp.module.ActionMask.allocate(mdp.config)
+    reward_buf = wp.zeros(num_envs, dtype=wp.float32)
+    done_buf = wp.zeros(num_envs, dtype=wp.int32)
+    info_buf = mdp.module.Info.allocate(mdp.config)
+    action_buf = wp.zeros(num_envs, dtype=wp.int32)
+
+    # Mutable state in closure
+    warp_state = [None]
+
+    # Episode tracking (like LogWrapper)
+    episode_returns = np.zeros(num_envs, dtype=np.float32)
+    episode_lengths = np.zeros(num_envs, dtype=np.int32)
+    # Persists last completed return per-env (like LogWrapper)
+    returned_episode_returns = np.zeros(num_envs, dtype=np.float32)
 
     # ==========================================================================
-    # Create network and optimizer
+    # Native Warp step via io_callback
     # ==========================================================================
-    network = ActorCritic(mdp.num_actions, activation=config["ACTIVATION"])
+
+    def warp_reset_impl():
+        """Reset and return initial obs."""
+        nonlocal episode_returns, episode_lengths, returned_episode_returns
+        warp_state[0] = mdp.init(mdp.config)
+        mdp.module.obs(warp_state[0], obs_buf, mdp.config)
+        wp.synchronize()
+
+        obs_x = np.array(obs_buf.x.numpy(), dtype=np.float32)
+        obs_y = np.array(obs_buf.y.numpy(), dtype=np.float32)
+        obs = np.stack([obs_x, obs_y], axis=-1)
+
+        episode_returns = np.zeros(num_envs, dtype=np.float32)
+        episode_lengths = np.zeros(num_envs, dtype=np.int32)
+        returned_episode_returns = np.zeros(num_envs, dtype=np.float32)
+
+        return obs
+
+    def warp_step_impl(action):
+        """Step and return (obs, reward, done, info)."""
+        nonlocal episode_returns, episode_lengths, returned_episode_returns
+
+        # Copy action to GPU
+        action_np = np.asarray(action, dtype=np.int32)
+        wp.copy(action_buf, wp.array(action_np, dtype=wp.int32))
+
+        # Step MDP
+        warp_state[0] = mdp.step(
+            warp_state[0], action_buf, mdp.config,
+            obs_buf, action_mask_buf, reward_buf, done_buf, info_buf
+        )
+        wp.synchronize()
+
+        # Get outputs as numpy (will be converted to JAX by io_callback)
+        obs_x = np.array(obs_buf.x.numpy(), dtype=np.float32)
+        obs_y = np.array(obs_buf.y.numpy(), dtype=np.float32)
+        obs = np.stack([obs_x, obs_y], axis=-1)
+        reward = np.array(reward_buf.numpy(), dtype=np.float32)
+        done = np.array(done_buf.numpy(), dtype=np.float32)
+
+        # Update episode tracking
+        episode_returns += reward
+        episode_lengths += 1
+
+        # Update returned_episode_returns (like LogWrapper):
+        # - Keep previous value if not done
+        # - Update to new_episode_return if done
+        done_mask = done > 0
+        returned_episode_returns = np.where(
+            done_mask, episode_returns, returned_episode_returns
+        ).astype(np.float32)
+
+        # Reset tracking for done episodes
+        episode_returns = np.where(done_mask, 0.0, episode_returns).astype(np.float32)
+        episode_lengths = np.where(done_mask, 0, episode_lengths).astype(np.int32)
+
+        # Return the persistent returned_episode_returns (for logging)
+        return obs, reward, done, returned_episode_returns.copy()
+
+    def env_reset():
+        return io_callback(
+            warp_reset_impl,
+            jax.ShapeDtypeStruct((num_envs, obs_dim), jnp.float32),
+            ordered=True,
+        )
+
+    def env_step(action):
+        result_shape = (
+            jax.ShapeDtypeStruct((num_envs, obs_dim), jnp.float32),
+            jax.ShapeDtypeStruct((num_envs,), jnp.float32),
+            jax.ShapeDtypeStruct((num_envs,), jnp.float32),
+            jax.ShapeDtypeStruct((num_envs,), jnp.float32),  # returned_returns
+        )
+        return io_callback(warp_step_impl, result_shape, action, ordered=True)
+
+    # ==========================================================================
+    # Network and optimizer
+    # ==========================================================================
+    network = ActorCritic(num_actions, activation=config["ACTIVATION"])
 
     def linear_schedule(count):
         frac = 1.0 - (count // (config["NUM_MINIBATCHES"] * config["UPDATE_EPOCHS"])) / num_updates
         return config["LR"] * frac
 
     # ==========================================================================
-    # Jitted functions for pure JAX operations
+    # Jitted functions
     # ==========================================================================
 
     @jax.jit
     def get_action_and_value(params, obs, rng):
-        """Get action, value, and log_prob from network."""
         pi, value = network.apply(params, obs)
         action = pi.sample(seed=rng)
         log_prob = pi.log_prob(action)
@@ -130,36 +190,29 @@ def make_train(config):
 
     @jax.jit
     def get_value(params, obs):
-        """Get value from network."""
         _, value = network.apply(params, obs)
         return value
 
     @jax.jit
     def compute_gae(rewards, values, dones, last_val):
-        """Compute GAE advantages."""
-        num_steps = len(rewards)
-        advantages = jnp.zeros_like(rewards)
-        gae = jnp.zeros_like(last_val)
+        num_steps = rewards.shape[0]
 
-        # Reverse scan for GAE
         def _gae_step(gae, t):
             done = dones[t]
             value = values[t]
             next_value = jnp.where(t == num_steps - 1, last_val, values[t + 1])
             next_done = jnp.where(t == num_steps - 1, jnp.zeros_like(done), dones[t + 1])
-
             delta = rewards[t] + config["GAMMA"] * next_value * (1 - next_done) - value
             gae = delta + config["GAMMA"] * config["GAE_LAMBDA"] * (1 - done) * gae
             return gae, gae
 
-        _, advantages = jax.lax.scan(_gae_step, gae, jnp.arange(num_steps - 1, -1, -1))
-        advantages = advantages[::-1]  # Reverse to get correct order
+        _, advantages = jax.lax.scan(_gae_step, jnp.zeros(num_envs), jnp.arange(num_steps - 1, -1, -1))
+        advantages = advantages[::-1]
         returns = advantages + values
         return advantages, returns
 
     @jax.jit
     def update_step(train_state, batch, rng):
-        """Single PPO update over all minibatches and epochs."""
         obs, actions, log_probs, values, advantages, returns = batch
         batch_size = obs.shape[0]
 
@@ -167,15 +220,11 @@ def make_train(config):
             pi, value = network.apply(params, mb_obs)
             log_prob = pi.log_prob(mb_actions)
 
-            # Value loss
-            value_pred_clipped = mb_values + (value - mb_values).clip(
-                -config["CLIP_EPS"], config["CLIP_EPS"]
-            )
+            value_pred_clipped = mb_values + (value - mb_values).clip(-config["CLIP_EPS"], config["CLIP_EPS"])
             value_losses = jnp.square(value - mb_returns)
             value_losses_clipped = jnp.square(value_pred_clipped - mb_returns)
             value_loss = 0.5 * jnp.maximum(value_losses, value_losses_clipped).mean()
 
-            # Policy loss
             ratio = jnp.exp(log_prob - mb_log_probs)
             adv_normalized = (mb_advantages - mb_advantages.mean()) / (mb_advantages.std() + 1e-8)
             loss_actor1 = ratio * adv_normalized
@@ -183,7 +232,6 @@ def make_train(config):
             policy_loss = -jnp.minimum(loss_actor1, loss_actor2).mean()
 
             entropy = pi.entropy().mean()
-
             total_loss = policy_loss + config["VF_COEF"] * value_loss - config["ENT_COEF"] * entropy
             return total_loss, (value_loss, policy_loss, entropy)
 
@@ -191,9 +239,8 @@ def make_train(config):
             train_state, rng = carry
             rng, perm_rng = jax.random.split(rng)
 
-            # Shuffle and create minibatches
             perm = jax.random.permutation(perm_rng, batch_size)
-            mb_obs = jnp.take(obs, perm, axis=0).reshape(config["NUM_MINIBATCHES"], -1, obs.shape[-1])
+            mb_obs = jnp.take(obs, perm, axis=0).reshape(config["NUM_MINIBATCHES"], -1, obs_dim)
             mb_actions = jnp.take(actions, perm, axis=0).reshape(config["NUM_MINIBATCHES"], -1)
             mb_log_probs = jnp.take(log_probs, perm, axis=0).reshape(config["NUM_MINIBATCHES"], -1)
             mb_values = jnp.take(values, perm, axis=0).reshape(config["NUM_MINIBATCHES"], -1)
@@ -201,17 +248,13 @@ def make_train(config):
             mb_returns = jnp.take(returns, perm, axis=0).reshape(config["NUM_MINIBATCHES"], -1)
 
             def _update_minibatch(train_state, minibatch):
-                mb_obs, mb_actions, mb_log_probs, mb_values, mb_advantages, mb_returns = minibatch
                 grad_fn = jax.value_and_grad(_loss_fn, has_aux=True)
-                (loss, aux), grads = grad_fn(
-                    train_state.params, mb_obs, mb_actions, mb_log_probs, mb_values, mb_advantages, mb_returns
-                )
+                (loss, aux), grads = grad_fn(train_state.params, *minibatch)
                 train_state = train_state.apply_gradients(grads=grads)
                 return train_state, (loss, aux)
 
             train_state, losses = jax.lax.scan(
-                _update_minibatch,
-                train_state,
+                _update_minibatch, train_state,
                 (mb_obs, mb_actions, mb_log_probs, mb_values, mb_advantages, mb_returns),
             )
             return (train_state, rng), losses
@@ -222,13 +265,83 @@ def make_train(config):
         return train_state, losses
 
     # ==========================================================================
-    # Main training function
+    # Trajectory collection with scan
+    # ==========================================================================
+
+    def collect_trajectory(params, obs, rng):
+        """Collect trajectory using scan + io_callback."""
+
+        def _step(carry, _):
+            obs, rng = carry
+            rng, action_rng = jax.random.split(rng)
+
+            # Get action from policy
+            action, value, log_prob = get_action_and_value(params, obs, action_rng)
+
+            # Step environment
+            next_obs, reward, done, returned_returns = env_step(action)
+
+            transition = {
+                "obs": obs,
+                "action": action,
+                "value": value,
+                "log_prob": log_prob,
+                "reward": reward,
+                "done": done,
+                "returned_returns": returned_returns,
+            }
+
+            return (next_obs, rng), transition
+
+        (final_obs, _), trajectory = jax.lax.scan(
+            _step, (obs, rng), None, length=config["NUM_STEPS"]
+        )
+
+        return final_obs, trajectory
+
+    # ==========================================================================
+    # Single training step (for outer scan)
+    # ==========================================================================
+
+    def train_step(runner_state, _):
+        """One training iteration: collect rollout + PPO update."""
+        train_state, obs, rng = runner_state
+
+        rng, rollout_rng = jax.random.split(rng)
+        final_obs, trajectory = collect_trajectory(train_state.params, obs, rollout_rng)
+
+        # Compute GAE
+        last_val = get_value(train_state.params, final_obs)
+        advantages, returns = compute_gae(
+            trajectory["reward"], trajectory["value"], trajectory["done"], last_val
+        )
+
+        # Flatten batch
+        batch = (
+            trajectory["obs"].reshape(-1, obs_dim),
+            trajectory["action"].reshape(-1),
+            trajectory["log_prob"].reshape(-1),
+            trajectory["value"].reshape(-1),
+            advantages.reshape(-1),
+            returns.reshape(-1),
+        )
+
+        # PPO update
+        rng, update_rng = jax.random.split(rng)
+        train_state, losses = update_step(train_state, batch, update_rng)
+
+        # Metric for logging
+        mean_return = trajectory["returned_returns"][-1].mean()
+
+        return (train_state, final_obs, rng), {"mean_return": mean_return}
+
+    # ==========================================================================
+    # Main training
     # ==========================================================================
 
     def train(rng):
-        # Init network
         rng, init_rng = jax.random.split(rng)
-        init_x = jnp.zeros((mdp.obs_dim,))
+        init_x = jnp.zeros((obs_dim,))
         network_params = network.init(init_rng, init_x)
 
         if config["ANNEAL_LR"]:
@@ -248,81 +361,24 @@ def make_train(config):
             tx=tx,
         )
 
-        # Init env
-        rng, reset_rng = jax.random.split(rng)
-        obs, env_state = env.reset(reset_rng, env_params)
+        # Reset environment
+        obs = env_reset()
 
-        # Training loop (Python loop - contains Warp calls)
-        for update in range(num_updates):
-            # Collect trajectory (Python loop - env.step uses Warp)
-            trajectory_obs = []
-            trajectory_actions = []
-            trajectory_log_probs = []
-            trajectory_values = []
-            trajectory_rewards = []
-            trajectory_dones = []
+        # Training loop with outer scan
+        runner_state = (train_state, obs, rng)
+        runner_state, metrics = jax.lax.scan(
+            train_step, runner_state, None, length=num_updates
+        )
 
-            for step in range(config["NUM_STEPS"]):
-                rng, action_rng, step_rng = jax.random.split(rng, 3)
-
-                # Get action (jitted)
-                action, value, log_prob = get_action_and_value(train_state.params, obs, action_rng)
-
-                # Store transition
-                trajectory_obs.append(obs)
-                trajectory_actions.append(action)
-                trajectory_log_probs.append(log_prob)
-                trajectory_values.append(value)
-
-                # Step env (Warp)
-                next_obs, env_state, reward, done, info = env.step(step_rng, env_state, action, env_params)
-
-                trajectory_rewards.append(reward)
-                trajectory_dones.append(done)
-
-                obs = next_obs
-
-            # Stack trajectory
-            trajectory_obs = jnp.stack(trajectory_obs)  # (num_steps, num_envs, obs_dim)
-            trajectory_actions = jnp.stack(trajectory_actions)  # (num_steps, num_envs)
-            trajectory_log_probs = jnp.stack(trajectory_log_probs)
-            trajectory_values = jnp.stack(trajectory_values)
-            trajectory_rewards = jnp.stack(trajectory_rewards)
-            trajectory_dones = jnp.stack(trajectory_dones)
-
-            # Compute GAE (jitted)
-            last_val = get_value(train_state.params, obs)
-            advantages, returns = compute_gae(
-                trajectory_rewards, trajectory_values, trajectory_dones, last_val
-            )
-
-            # Flatten batch
-            batch_obs = trajectory_obs.reshape(-1, mdp.obs_dim)
-            batch_actions = trajectory_actions.reshape(-1)
-            batch_log_probs = trajectory_log_probs.reshape(-1)
-            batch_values = trajectory_values.reshape(-1)
-            batch_advantages = advantages.reshape(-1)
-            batch_returns = returns.reshape(-1)
-
-            # Update network (jitted)
-            rng, update_rng = jax.random.split(rng)
-            train_state, losses = update_step(
-                train_state,
-                (batch_obs, batch_actions, batch_log_probs, batch_values, batch_advantages, batch_returns),
-                update_rng,
-            )
-
-            # Logging
-            if config.get("DEBUG") and update % 10 == 0:
-                mean_return = info.get("returned_episode_returns", jnp.zeros(1)).mean()
-                print(f"update={update}, mean_return={mean_return:.2f}")
-
-        return {"train_state": train_state, "env_state": env_state}
+        train_state, final_obs, _ = runner_state
+        return {"train_state": train_state, "metrics": metrics}
 
     return train
 
 
 if __name__ == "__main__":
+    wp.init()
+
     config = {
         "LR": 2.5e-4,
         "NUM_ENVS": 64,
@@ -341,6 +397,26 @@ if __name__ == "__main__":
         "ANNEAL_LR": True,
         "DEBUG": True,
     }
+
     rng = jax.random.PRNGKey(30)
     train_fn = make_train(config)
+
+    num_updates = int(config["TOTAL_TIMESTEPS"] // config["NUM_STEPS"] // config["NUM_ENVS"])
+    print("PPO Native - Full scan (inner + outer)")
+    print(f"  {config['NUM_ENVS']} envs, {config['NUM_STEPS']} steps/rollout, {num_updates} updates")
+
+    import time
+    t0 = time.time()
     out = train_fn(rng)
+    elapsed = time.time() - t0
+
+    # Print metrics
+    mean_returns = out["metrics"]["mean_return"]
+    print(f"\nDone in {elapsed:.1f}s ({config['TOTAL_TIMESTEPS']/elapsed:.0f} steps/sec)")
+    print(f"Final mean return: {mean_returns[-1]:.2f}")
+    print(f"Max mean return: {mean_returns.max():.2f}")
+
+    # Learning curve
+    print("\nLearning curve:")
+    for i in range(0, len(mean_returns), max(1, len(mean_returns) // 6)):
+        print(f"  update {i:3d}: {mean_returns[i]:.2f}")
