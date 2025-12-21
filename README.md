@@ -116,3 +116,17 @@ Actions are always arrays. The `legal_actions` function computes valid actions f
 The dtype encodes the action type:
 - `int32` → discrete (mask is 0/1)
 - `float32` → continuous (always [-1, 1], environment scales internally)
+
+## MDP Registry
+
+Standard experiment configurations packaged as ready-to-use MDPs.
+
+```python
+from registry import register, make, list_mdps
+
+# Create MDP by name
+env = make("gridworld-maze-v0", num_envs=64)
+
+# List available
+print(list_mdps())
+```

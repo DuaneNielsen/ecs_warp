@@ -3,18 +3,20 @@
 Adapts our stateless MDP interface to the Gymnax interface used by PureJaxRL.
 
 Usage:
-    from envs.jax_wrapper import GridworldImageWrapper
+    from envs.jax_wrapper import WarpEnvWrapper, LogWrapper
     from envs import gridworld, gridworld_levels
 
-    # Create wrapper with image observations
-    env = GridworldImageWrapper(config)
+    # Create wrapper
+    env = WarpEnvWrapper(mdp_module=gridworld, config=config, obs_dim=2)
+    env = LogWrapper(env)  # optional episode logging
 
     # Use with PureJaxRL
     obs, state = env.reset(jax.random.PRNGKey(0))
-    # obs shape: (num_envs, 4, grid_height, grid_width)
-    # channels: 0=walls, 1=agent, 2=goals, 3=lava
-
     obs, state, reward, done, info = env.step(key, state, action)
+
+For image observations, use the obs override in create_mdp_from_module:
+    init, step = create_mdp_from_module(gridworld, obs=gridworld.image_obs)
+    obs_buf = gridworld.ImageObs.allocate(config)
 """
 
 import jax
@@ -48,6 +50,7 @@ class WarpEnvWrapper:
         mdp_module,
         config,
         obs_dim: int,
+        num_actions: int = 4,
         action_dtype=jnp.int32,
     ):
         """Initialize wrapper.
@@ -56,12 +59,14 @@ class WarpEnvWrapper:
             mdp_module: Module with MDP functions (e.g., gridworld)
             config: Warp config struct (already allocated and configured)
             obs_dim: Observation dimension (flattened)
+            num_actions: Number of discrete actions
             action_dtype: JAX dtype for actions
         """
         self.mdp_module = mdp_module
         self.config = config
         self.num_envs = config.num_worlds
         self.obs_dim = obs_dim
+        self.num_actions = num_actions
         self.action_dtype = action_dtype
 
         # Create MDP functions
@@ -69,6 +74,7 @@ class WarpEnvWrapper:
 
         # Allocate output buffers (reused each step)
         self._obs_buf = mdp_module.Obs.allocate(config)
+        self._action_mask_buf = wp.zeros((self.num_envs, num_actions), dtype=wp.int32)
         self._reward_buf = wp.zeros(self.num_envs, dtype=wp.float32)
         self._done_buf = wp.zeros(self.num_envs, dtype=wp.int32)
         self._info_buf = None
@@ -146,6 +152,7 @@ class WarpEnvWrapper:
             self._action_buf,
             self.config,
             self._obs_buf,
+            self._action_mask_buf,
             self._reward_buf,
             self._done_buf,
             self._info_buf,
@@ -188,10 +195,6 @@ class WarpEnvWrapper:
         except ImportError:
             return {"n": 4, "dtype": jnp.int32}
 
-    @property
-    def num_actions(self) -> int:
-        """Number of discrete actions."""
-        return 4
 
 
 class LogWrapper:
@@ -264,158 +267,3 @@ class LogWrapper:
         info["returned_episode"] = done
 
         return obs, log_state, reward, done, info
-
-
-class GridworldImageWrapper:
-    """Gridworld wrapper with multi-channel image observations.
-
-    Observation shape: (num_envs, 4, grid_height, grid_width)
-    Channels:
-        0 = walls (1 where wall, 0 elsewhere)
-        1 = agent (1 at agent position, 0 elsewhere)
-        2 = goals (1 at goal positions, 0 elsewhere)
-        3 = lava (1 where lava, 0 elsewhere)
-
-    Compatible with PureJaxRL's Gymnax interface.
-    """
-
-    def __init__(self, config):
-        """Initialize wrapper.
-
-        Args:
-            config: Gridworld Config struct (already allocated and configured)
-        """
-        from envs import gridworld
-        from core.mdp_core import create_mdp_from_module
-
-        self.mdp_module = gridworld
-        self.config = config
-        self.num_envs = config.num_worlds
-        self.grid_height = config.grid_height
-        self.grid_width = config.grid_width
-        self.num_channels = gridworld.NUM_IMG_CHANNELS
-
-        # Observation shape for Gymnax
-        self.obs_shape = (self.num_channels, self.grid_height, self.grid_width)
-        self.obs_dim = self.num_channels * self.grid_height * self.grid_width
-
-        # Create MDP functions
-        self.init_fn, self.step_fn = create_mdp_from_module(gridworld)
-
-        # Allocate output buffers
-        self._obs_buf = gridworld.ImageObs.allocate(config)
-        self._reward_buf = wp.zeros(self.num_envs, dtype=wp.float32)
-        self._done_buf = wp.zeros(self.num_envs, dtype=wp.int32)
-        self._info_buf = gridworld.Info.allocate(config)
-
-        # Preallocate action buffer
-        self._action_buf = wp.zeros(self.num_envs, dtype=wp.int32)
-
-    def _obs_to_jax(self) -> jnp.ndarray:
-        """Convert image observation buffer to JAX array."""
-        # Get flattened data and reshape to (N, C, H, W)
-        obs_flat = jnp.from_dlpack(self._obs_buf.data)
-        return obs_flat.reshape(
-            self.num_envs, self.num_channels, self.grid_height, self.grid_width
-        )
-
-    def _action_to_warp(self, action: jnp.ndarray):
-        """Convert JAX action array to Warp buffer."""
-        action_int = action.astype(jnp.int32)
-        action_wp = wp.from_dlpack(action_int)
-        wp.copy(self._action_buf, action_wp)
-
-    def reset(
-        self,
-        key: jax.random.PRNGKey,
-        params: Optional[EnvParams] = None
-    ) -> Tuple[jnp.ndarray, Any]:
-        """Reset all environments.
-
-        Returns:
-            obs: Image observations (num_envs, 4, H, W)
-            state: Warp state struct
-        """
-        state = self.init_fn(self.config)
-
-        # Get initial observations
-        self.mdp_module.image_obs(state, self._obs_buf, self.config)
-        wp.synchronize()
-
-        obs = self._obs_to_jax()
-        return obs, state
-
-    def step(
-        self,
-        key: jax.random.PRNGKey,
-        state: Any,
-        action: jnp.ndarray,
-        params: Optional[EnvParams] = None,
-    ) -> Tuple[jnp.ndarray, Any, jnp.ndarray, jnp.ndarray, dict]:
-        """Step all environments.
-
-        Returns:
-            obs: Image observations (num_envs, 4, H, W)
-            state: Updated Warp state
-            reward: Rewards (num_envs,)
-            done: Done flags (num_envs,)
-            info: Info dict
-        """
-        # Convert action to Warp
-        self._action_to_warp(action)
-
-        # Step MDP (uses standard obs internally, we compute image obs separately)
-        # We need a dummy obs buffer for the step function
-        dummy_obs = self.mdp_module.Obs.allocate(self.config)
-        state = self.step_fn(
-            state,
-            self._action_buf,
-            self.config,
-            dummy_obs,
-            self._reward_buf,
-            self._done_buf,
-            self._info_buf,
-        )
-
-        # Compute image observations
-        self.mdp_module.image_obs(state, self._obs_buf, self.config)
-        wp.synchronize()
-
-        # Convert outputs to JAX
-        obs = self._obs_to_jax()
-        reward = jnp.from_dlpack(self._reward_buf)
-        done = jnp.from_dlpack(self._done_buf).astype(jnp.float32)
-
-        info = {
-            "final_episode_length": jnp.from_dlpack(
-                self._info_buf.final_episode_length
-            )
-        }
-
-        return obs, state, reward, done, info
-
-    def observation_space(self, params: Optional[EnvParams] = None):
-        """Return observation space."""
-        try:
-            from gymnax.environments.spaces import Box
-            return Box(
-                low=0,
-                high=1,
-                shape=self.obs_shape,
-                dtype=jnp.int32,
-            )
-        except ImportError:
-            return {"shape": self.obs_shape, "dtype": jnp.int32}
-
-    def action_space(self, params: Optional[EnvParams] = None):
-        """Return action space."""
-        try:
-            from gymnax.environments.spaces import Discrete
-            return Discrete(num_categories=4)
-        except ImportError:
-            return {"n": 4, "dtype": jnp.int32}
-
-    @property
-    def num_actions(self) -> int:
-        """Number of discrete actions."""
-        return 4
