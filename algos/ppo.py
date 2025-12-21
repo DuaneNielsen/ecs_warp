@@ -1,11 +1,11 @@
 """PPO with native Warp interface.
 
-Uses io_callback + jax.lax.scan for both trajectory collection and training loop.
+Uses jax_callable for GPU-only integration (no CPU round-trips).
 Uses native log_episodes wrapper for episode tracking.
 
 Key patterns:
+- jax_callable wraps Warp step function as JAX primitive (data stays on GPU)
 - Warp state held in closure (not passed through JAX)
-- io_callback wraps Warp step to prevent JAX tracing
 - log_episodes wrapper tracks episode returns/lengths natively in Warp
 """
 import jax
@@ -14,7 +14,7 @@ import flax.linen as nn
 import numpy as np
 import optax
 import warp as wp
-from jax.experimental import io_callback
+from warp.jax_experimental import jax_callable
 from flax.linen.initializers import constant, orthogonal
 from flax.training.train_state import TrainState
 import distrax
@@ -22,6 +22,13 @@ import distrax
 from registry import make, MDPSpec
 from core.mdp_wrappers import log_episodes
 from core.mdp_core import create_mdp_from_module
+
+
+# Kernel for int32 to float32 conversion
+@wp.kernel
+def _copy_int_to_float(src: wp.array(dtype=wp.int32), dst: wp.array(dtype=wp.float32)):
+    i = wp.tid()
+    dst[i] = wp.float32(src[i])
 
 
 class ActorCritic(nn.Module):
@@ -79,62 +86,55 @@ def make_train(config):
     wrapped_module = log_episodes(mdp.module)
     init_fn, step_fn = create_mdp_from_module(wrapped_module)
 
-    # Allocate persistent Warp buffers (using wrapped module's types)
-    obs_buf = wrapped_module.Obs.allocate(mdp.config)
-    action_mask_buf = mdp.module.ActionMask.allocate(mdp.config)
-    reward_buf = wp.zeros(num_envs, dtype=wp.float32)
-    done_buf = wp.zeros(num_envs, dtype=wp.int32)
-    info_buf = mdp.module.Info.allocate(mdp.config)
-
-    # Mutable state in closure (will have episode tracking fields from wrapper)
-    warp_state = [None]
+    # Initialize MDP once - allocates state and all buffers, computes initial obs
+    state, mdp_config, obs_buf, action_mask_buf, reward_buf, done_buf, info_buf = init_fn(mdp.config)
+    warp_state = [state]  # Mutable reference for step updates
 
     # ==========================================================================
-    # Native Warp step via io_callback
+    # JAX-callable step (GPU-only, no CPU round-trip)
     # ==========================================================================
 
-    def warp_reset_impl():
-        """Reset and return initial obs."""
-        warp_state[0] = init_fn(mdp.config)
-        wrapped_module.obs(warp_state[0], obs_buf, mdp.config)
-        wp.synchronize()
-        return np.stack([obs_buf.x.numpy(), obs_buf.y.numpy()], axis=-1)
-
-    def warp_step_impl(action):
-        """Step and return (obs, reward, done, returned_episode_returns)."""
-        # Create action array on GPU directly from numpy
-        action_wp = wp.array(np.asarray(action, dtype=np.int32), dtype=wp.int32)
-
-        # Step MDP (log_episodes wrapper handles episode tracking)
+    def jax_step_func(
+        action: wp.array(dtype=wp.int32),
+        # Outputs (allocated by jax_callable)
+        obs_x_out: wp.array(dtype=wp.float32),
+        obs_y_out: wp.array(dtype=wp.float32),
+        reward_out: wp.array(dtype=wp.float32),
+        done_out: wp.array(dtype=wp.float32),
+        returned_returns_out: wp.array(dtype=wp.float32),
+    ):
+        """Step MDP and copy outputs."""
         warp_state[0] = step_fn(
-            warp_state[0], action_wp, mdp.config,
+            warp_state[0], action, mdp_config,
             obs_buf, action_mask_buf, reward_buf, done_buf, info_buf
         )
-        wp.synchronize()
+        wp.copy(obs_x_out, obs_buf.x)
+        wp.copy(obs_y_out, obs_buf.y)
+        wp.copy(reward_out, reward_buf)
+        wp.launch(_copy_int_to_float, dim=num_envs, inputs=[done_buf, done_out])
+        wp.copy(returned_returns_out, warp_state[0].returned_episode_return)
 
-        # Get outputs - .numpy() returns numpy array, no need for np.array() wrapper
-        obs = np.stack([obs_buf.x.numpy(), obs_buf.y.numpy()], axis=-1)
-        reward = reward_buf.numpy()
-        done = done_buf.numpy().astype(np.float32)
-        returned_returns = warp_state[0].returned_episode_return.numpy()
+    jax_step = jax_callable(jax_step_func, num_outputs=5)
 
-        return obs, reward, done, returned_returns
-
-    def env_reset():
-        return io_callback(
-            warp_reset_impl,
-            jax.ShapeDtypeStruct((num_envs, obs_dim), jnp.float32),
-            ordered=True,
-        )
+    output_dims = {
+        "obs_x_out": (num_envs,),
+        "obs_y_out": (num_envs,),
+        "reward_out": (num_envs,),
+        "done_out": (num_envs,),
+        "returned_returns_out": (num_envs,),
+    }
 
     def env_step(action):
-        result_shape = (
-            jax.ShapeDtypeStruct((num_envs, obs_dim), jnp.float32),
-            jax.ShapeDtypeStruct((num_envs,), jnp.float32),
-            jax.ShapeDtypeStruct((num_envs,), jnp.float32),
-            jax.ShapeDtypeStruct((num_envs,), jnp.float32),  # returned_returns
-        )
-        return io_callback(warp_step_impl, result_shape, action, ordered=True)
+        """Step environment via jax_callable (GPU-only)."""
+        obs_x, obs_y, reward, done, returned_returns = jax_step(action, output_dims=output_dims)
+        obs = jnp.stack([obs_x, obs_y], axis=-1)
+        return obs, reward, done, returned_returns
+
+    # Initial observation (from init_fn, stays on GPU via DLPack)
+    initial_obs = jnp.stack([
+        jax.dlpack.from_dlpack(obs_buf.x),
+        jax.dlpack.from_dlpack(obs_buf.y),
+    ], axis=-1)
 
     # ==========================================================================
     # Network and optimizer
@@ -329,11 +329,8 @@ def make_train(config):
             tx=tx,
         )
 
-        # Reset environment
-        obs = env_reset()
-
         # Training loop with outer scan
-        runner_state = (train_state, obs, rng)
+        runner_state = (train_state, initial_obs, rng)
         runner_state, metrics = jax.lax.scan(
             train_step, runner_state, None, length=num_updates
         )

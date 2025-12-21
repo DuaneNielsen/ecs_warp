@@ -203,6 +203,9 @@ def add_clone_method(struct_class):
 
 def create_mdp(
     state_allocator,
+    obs_allocator,
+    action_mask_allocator,
+    info_allocator,
     transition,
     reward,
     termination,
@@ -215,6 +218,9 @@ def create_mdp(
 
     Args:
         state_allocator(config) -> state: Allocate state arrays
+        obs_allocator(config) -> obs_buf: Allocate observation buffer
+        action_mask_allocator(config) -> action_mask: Allocate action mask buffer
+        info_allocator(config) -> info: Allocate info buffer
         transition(state, action, config): Modify state based on action
         reward(state, reward_buf, config): Compute rewards from state
         termination(state, done_buf, config): Compute done flags from state
@@ -225,18 +231,30 @@ def create_mdp(
 
     Returns:
         (init, step) tuple:
-            init(config) -> state: Allocate and reset all worlds
-            step(state, action, config, obs_buf, action_mask, reward_buf, done_buf, info=None) -> state
+            init(config) -> (state, config, obs, action_mask, reward, done, info)
+            step(state, action, config, obs, action_mask, reward, done, info) -> state
     """
 
     def init(config):
-        """Allocate state and reset all worlds."""
+        """Allocate state and all buffers, reset all worlds."""
         state = state_allocator(config)
+        obs_buf = obs_allocator(config)
+        action_mask_buf = action_mask_allocator(config)
+        reward_buf = wp.zeros(config.num_worlds, dtype=wp.float32)
+        done_buf = wp.zeros(config.num_worlds, dtype=wp.int32)
+        info_buf = info_allocator(config)
+
+        # Reset all worlds
         reset_flags = wp.ones(config.num_worlds, dtype=wp.int32)
         reset(reset_flags, state, config)
-        return state
 
-    def step(state, action, config, obs_buf, action_mask, reward_buf, done_buf, info=None):
+        # Compute initial observations
+        obs(state, obs_buf, config)
+        legal_actions(state, action_mask_buf, config)
+
+        return state, config, obs_buf, action_mask_buf, reward_buf, done_buf, info_buf
+
+    def step(state, action, config, obs_buf, action_mask_buf, reward_buf, done_buf, info_buf):
         """Execute one MDP step with auto-reset."""
         # 1. Transition (modifies state)
         transition(state, action, config)
@@ -246,15 +264,15 @@ def create_mdp(
         termination(state, done_buf, config)
 
         # 3. Capture terminal info before reset (optional)
-        if info is not None and info_capture is not None:
-            info_capture(done_buf, state, info, config)
+        if info_capture is not None:
+            info_capture(done_buf, state, info_buf, config)
 
         # 4. Reset terminated worlds
         reset(done_buf, state, config)
 
         # 5. Compute observations and legal actions (from post-reset state)
         obs(state, obs_buf, config)
-        legal_actions(state, action_mask, config)
+        legal_actions(state, action_mask_buf, config)
 
         return state
 
@@ -265,7 +283,10 @@ def create_mdp_from_module(module: ModuleType, obs=None, legal_actions=None):
     """Create an MDP from a module using naming conventions.
 
     Required module attributes:
-        - state_allocator(config) OR State.allocate(config)
+        - State.allocate(config) - state allocator
+        - Obs.allocate(config) - observation buffer allocator
+        - ActionMask.allocate(config) - action mask buffer allocator
+        - Info.allocate(config) - info buffer allocator
         - transition(state, action, config)
         - reward(state, reward_buf, config)
         - termination(state, done_buf, config)
@@ -284,7 +305,9 @@ def create_mdp_from_module(module: ModuleType, obs=None, legal_actions=None):
     Automatically adds .clone() method to State and Obs if not present.
 
     Returns:
-        (init, step) tuple
+        (init, step) tuple:
+            init(config) -> (state, config, obs, action_mask, reward, done, info)
+            step(state, action, config, obs, action_mask, reward, done, info) -> state
     """
     # Add clone method to structs if not already present
     for struct_name in ['State', 'Obs', 'Info']:
@@ -293,13 +316,18 @@ def create_mdp_from_module(module: ModuleType, obs=None, legal_actions=None):
             if not hasattr(struct_class, 'clone'):
                 add_clone_method(struct_class)
 
-    # Get state factory - try state_allocator first, then State.allocate
-    if hasattr(module, 'state_allocator'):
-        state_allocator = module.state_allocator
-    elif hasattr(module, 'State') and hasattr(module.State, 'allocate'):
-        state_allocator = module.State.allocate
-    else:
-        raise AttributeError(f"Module {module.__name__} must define 'state_allocator' or 'State.allocate'")
+    # Get allocators from module structs
+    def get_allocator(struct_name):
+        if hasattr(module, struct_name):
+            struct = getattr(module, struct_name)
+            if hasattr(struct, 'allocate'):
+                return struct.allocate
+        raise AttributeError(f"Module {module.__name__} must define '{struct_name}.allocate'")
+
+    state_allocator = get_allocator('State')
+    obs_allocator = get_allocator('Obs')
+    action_mask_allocator = get_allocator('ActionMask')
+    info_allocator = get_allocator('Info')
 
     # Required functions
     required = ['transition', 'reward', 'termination', 'reset', 'obs', 'legal_actions']
@@ -320,6 +348,9 @@ def create_mdp_from_module(module: ModuleType, obs=None, legal_actions=None):
 
     return create_mdp(
         state_allocator=state_allocator,
+        obs_allocator=obs_allocator,
+        action_mask_allocator=action_mask_allocator,
+        info_allocator=info_allocator,
         transition=funcs['transition'],
         reward=funcs['reward'],
         termination=funcs['termination'],

@@ -148,6 +148,13 @@ register("gridworld-corridor-v0", lambda **kw: _make_gridworld(level="corridor",
 register("gridworld-empty-v0", lambda **kw: _make_gridworld(level="empty_8x8", max_steps=100, **kw))
 register("gridworld-delayed-v0", lambda **kw: _make_gridworld(level="delayed_goal", max_steps=20, **kw))
 
+# Large benchmark levels
+register("gridworld-32x32-v0", lambda **kw: _make_gridworld(level="empty_32x32", max_steps=500, **kw))
+register("gridworld-64x64-v0", lambda **kw: _make_gridworld(level="empty_64x64", max_steps=1000, **kw))
+register("gridworld-128x128-v0", lambda **kw: _make_gridworld(level="empty_128x128", max_steps=2000, **kw))
+register("gridworld-256x256-v0", lambda **kw: _make_gridworld(level="empty_256x256", max_steps=4000, **kw))
+register("gridworld-512x512-v0", lambda **kw: _make_gridworld(level="empty_512x512", max_steps=8000, **kw))
+
 
 # =============================================================================
 # Pong MDPs (placeholder - implement when ready)
