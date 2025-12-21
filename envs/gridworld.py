@@ -39,6 +39,7 @@ ACTION_DOWN = 1
 ACTION_LEFT = 2
 ACTION_RIGHT = 3
 NUM_ACTIONS = 4
+OBS_DIM = 2
 
 # Coordinate axes
 X = 0
@@ -178,7 +179,7 @@ class State:
 
 @wp.struct
 class Obs:
-    """Observation output."""
+    """Observation output (struct-of-arrays)."""
     x: wp.array(dtype=wp.float32)
     y: wp.array(dtype=wp.float32)
 
@@ -187,6 +188,19 @@ class Obs:
         obs = Obs()
         obs.x = wp.zeros(config.num_worlds, dtype=wp.float32)
         obs.y = wp.zeros(config.num_worlds, dtype=wp.float32)
+        return obs
+
+
+@wp.struct
+class FlatObs:
+    """Observation output (one-hot encoding of position for JAX integration)."""
+    data: wp.array2d(dtype=wp.float32)
+
+    @staticmethod
+    def allocate(config: Config) -> 'FlatObs':
+        obs = FlatObs()
+        obs_dim = config.grid_width * config.grid_height
+        obs.data = wp.zeros((config.num_worlds, obs_dim), dtype=wp.float32)
         return obs
 
 
@@ -369,6 +383,21 @@ def obs_system(state: State, config: Config, obs: Obs):
     i = wp.tid()
     obs.x[i] = wp.float32(state.pos.x[i, 0]) / wp.float32(config.grid_width - 1)
     obs.y[i] = wp.float32(state.pos.y[i, 0]) / wp.float32(config.grid_height - 1)
+
+
+@wp.kernel
+def obs_flat_system(state: State, config: Config, obs_data: wp.array2d(dtype=wp.float32)):
+    """System: Generate one-hot position encoding."""
+    i = wp.tid()
+    grid_size = config.grid_width * config.grid_height
+    # Clear previous one-hot
+    for j in range(grid_size):
+        obs_data[i, j] = 0.0
+    # Set one-hot at current position
+    x = state.pos.x[i, 0]
+    y = state.pos.y[i, 0]
+    idx = y * config.grid_width + x
+    obs_data[i, idx] = 1.0
 
 
 @wp.kernel
@@ -611,6 +640,11 @@ def obs(state, obs_buf, config):
     wp.launch(obs_system, dim=config.num_worlds, inputs=[state, config, obs_buf])
 
 
+def obs_flat(state, obs_buf: FlatObs, config):
+    """Observation: normalized (x, y) as flat 2D array for JAX."""
+    wp.launch(obs_flat_system, dim=config.num_worlds, inputs=[state, config, obs_buf.data])
+
+
 def image_obs(state, obs_buf: ImageObs, config):
     """Observation: multi-channel image (walls, agent, goals, lava)."""
     n = config.num_worlds
@@ -735,11 +769,27 @@ def configure_world_from_array(
 # Visualization
 # =============================================================================
 
-def print_grid(state: State, config: Config, world_idx: int = 0):
-    """Print ASCII visualization of the grid for a specific world."""
+def render(state: State, config: Config, world_idx: int = 0) -> str:
+    """Render ASCII visualization of the grid for a specific world.
+
+    Characters:
+        @ = agent
+        G = goal
+        # = wall
+        ~ = lava
+        . = empty
+
+    Args:
+        state: Current game state
+        config: Grid configuration
+        world_idx: Which world to render (default 0)
+
+    Returns:
+        Multi-line string representation of the grid
+    """
     terrain_np = state.terrain.data.numpy()
-    goals_x_np = state.goals.x.numpy()[world_idx]  # (max_goals,)
-    goals_y_np = state.goals.y.numpy()[world_idx]  # (max_goals,)
+    goals_x_np = state.goals.x.numpy()[world_idx]
+    goals_y_np = state.goals.y.numpy()[world_idx]
     goals_count = state.goals.count.numpy()[world_idx]
     pos_x = state.pos.x.numpy()[world_idx, 0]
     pos_y = state.pos.y.numpy()[world_idx, 0]
@@ -747,13 +797,14 @@ def print_grid(state: State, config: Config, world_idx: int = 0):
     # Build goal set for fast lookup
     goal_set = {(goals_x_np[i], goals_y_np[i]) for i in range(goals_count)}
 
-    print(f"  +" + "-" * config.grid_width + "+")
+    lines = []
+    lines.append("+" + "-" * config.grid_width + "+")
     for y in range(config.grid_height - 1, -1, -1):
-        row = "  |"
+        row = "|"
         for x in range(config.grid_width):
             terrain_val = terrain_np[world_idx, y * config.grid_width + x]
             if x == pos_x and y == pos_y:
-                row += "A"  # Agent
+                row += "@"  # Agent
             elif (x, y) in goal_set:
                 row += "G"  # Goal
             elif terrain_val == TERRAIN_WALL:
@@ -763,7 +814,51 @@ def print_grid(state: State, config: Config, world_idx: int = 0):
             else:
                 row += "."
         row += "|"
-        print(row)
-    print(f"  +" + "-" * config.grid_width + "+")
+        lines.append(row)
+    lines.append("+" + "-" * config.grid_width + "+")
+    return "\n".join(lines)
+
+
+def render_tiled(state: State, config: Config, rows: int = 2, cols: int = 4) -> str:
+    """Render multiple worlds in a tiled grid layout.
+
+    Args:
+        state: Current game state
+        config: Grid configuration
+        rows: Number of rows in the tile grid
+        cols: Number of columns in the tile grid
+
+    Returns:
+        Multi-line string with worlds arranged in a grid.
+        Renders worlds 0 to (rows * cols - 1).
+    """
+    # Render each world
+    grids = []
+    for i in range(rows * cols):
+        if i < config.num_worlds:
+            grids.append(render(state, config, world_idx=i).split('\n'))
+        else:
+            # Empty placeholder if fewer worlds than tiles
+            h = config.grid_height + 2  # +2 for top/bottom borders
+            w = config.grid_width + 2   # +2 for side borders
+            grids.append([' ' * w] * h)
+
+    # Combine into tiled output
+    lines = []
+    for row in range(rows):
+        row_grids = grids[row * cols : (row + 1) * cols]
+        # Zip lines from each grid in this row
+        for line_idx in range(len(row_grids[0])):
+            line = '  '.join(g[line_idx] for g in row_grids)
+            lines.append(line)
+        if row < rows - 1:
+            lines.append('')  # Blank line between rows
+
+    return '\n'.join(lines)
+
+
+def print_grid(state: State, config: Config, world_idx: int = 0):
+    """Print ASCII visualization of the grid. See render() for details."""
+    print(render(state, config, world_idx))
 
 

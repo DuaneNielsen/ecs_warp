@@ -135,7 +135,7 @@ def _make_gridworld(
         config=config,
         module=gridworld,
         num_envs=num_envs,
-        obs_dim=2,  # (x, y) position
+        obs_dim=w * h,  # one-hot position encoding
         num_actions=4,  # up, down, left, right
         max_steps=max_steps,
     )

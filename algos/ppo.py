@@ -82,9 +82,13 @@ def make_train(config):
     obs_dim = mdp.obs_dim
     num_actions = mdp.num_actions
 
-    # Wrap module with log_episodes for episode tracking
+    # Wrap module with log_episodes, use flat obs for JAX integration
     wrapped_module = log_episodes(mdp.module)
-    init_fn, step_fn = create_mdp_from_module(wrapped_module)
+    wrapped_module.Obs = mdp.module.FlatObs  # Use flat obs for JAX
+    init_fn, step_fn = create_mdp_from_module(
+        wrapped_module,
+        obs=mdp.module.obs_flat,
+    )
 
     # Initialize MDP once - allocates state and all buffers, computes initial obs
     state, mdp_config, obs_buf, action_mask_buf, reward_buf, done_buf, info_buf = init_fn(mdp.config)
@@ -97,8 +101,7 @@ def make_train(config):
     def jax_step_func(
         action: wp.array(dtype=wp.int32),
         # Outputs (allocated by jax_callable)
-        obs_x_out: wp.array(dtype=wp.float32),
-        obs_y_out: wp.array(dtype=wp.float32),
+        obs_out: wp.array2d(dtype=wp.float32),
         reward_out: wp.array(dtype=wp.float32),
         done_out: wp.array(dtype=wp.float32),
         returned_returns_out: wp.array(dtype=wp.float32),
@@ -108,17 +111,15 @@ def make_train(config):
             warp_state[0], action, mdp_config,
             obs_buf, action_mask_buf, reward_buf, done_buf, info_buf
         )
-        wp.copy(obs_x_out, obs_buf.x)
-        wp.copy(obs_y_out, obs_buf.y)
+        wp.copy(obs_out, obs_buf.data)
         wp.copy(reward_out, reward_buf)
         wp.launch(_copy_int_to_float, dim=num_envs, inputs=[done_buf, done_out])
         wp.copy(returned_returns_out, warp_state[0].returned_episode_return)
 
-    jax_step = jax_callable(jax_step_func, num_outputs=5)
+    jax_step = jax_callable(jax_step_func, num_outputs=4)
 
     output_dims = {
-        "obs_x_out": (num_envs,),
-        "obs_y_out": (num_envs,),
+        "obs_out": (num_envs, obs_dim),
         "reward_out": (num_envs,),
         "done_out": (num_envs,),
         "returned_returns_out": (num_envs,),
@@ -126,15 +127,11 @@ def make_train(config):
 
     def env_step(action):
         """Step environment via jax_callable (GPU-only)."""
-        obs_x, obs_y, reward, done, returned_returns = jax_step(action, output_dims=output_dims)
-        obs = jnp.stack([obs_x, obs_y], axis=-1)
+        obs, reward, done, returned_returns = jax_step(action, output_dims=output_dims)
         return obs, reward, done, returned_returns
 
     # Initial observation (from init_fn, stays on GPU via DLPack)
-    initial_obs = jnp.stack([
-        jax.dlpack.from_dlpack(obs_buf.x),
-        jax.dlpack.from_dlpack(obs_buf.y),
-    ], axis=-1)
+    initial_obs = jax.dlpack.from_dlpack(obs_buf.data)
 
     # ==========================================================================
     # Network and optimizer
