@@ -654,6 +654,90 @@ def decode_action_nesw_kernel(
     out_action[i] = new_y * config.grid_width + new_x
 
 
+@wp.kernel
+def action_mask_clear_kernel(action_mask: ActionMask):
+    """Clear positional action mask to all zeros."""
+    world, cell = wp.tid()
+    action_mask.mask[world, cell] = 0
+
+
+@wp.kernel
+def action_mask_sparse_nesw_kernel(
+    state: State,
+    config: Config,
+    action_mask: ActionMask,
+    delta: wp.array2d(dtype=wp.int32),
+):
+    """Set only NESW neighbors as legal in positional action mask.
+
+    Uses candidate generation: only 4 positions are marked legal.
+    Must be called after action_mask_clear_kernel.
+    """
+    i = wp.tid()
+    px = state.pos.x[i, 0]
+    py = state.pos.y[i, 0]
+    W = config.grid_width
+
+    # Generate 4 candidates, write to positional mask
+    for a in range(4):
+        new_x = px + delta[a, X]
+        new_y = py + delta[a, Y]
+        blocked = is_blocked(state.terrain, config.grid_width, config.grid_height, i, new_x, new_y)
+        if not blocked:
+            action_idx = new_y * W + new_x
+            action_mask.mask[i, action_idx] = 1
+
+
+@wp.kernel
+def action_mask_sparse_nesw_turbo_kernel(
+    state: State,
+    config: Config,
+    action_mask: ActionMask,
+    delta: wp.array2d(dtype=wp.int32),
+    prev_x: wp.array(dtype=wp.int32),
+    prev_y: wp.array(dtype=wp.int32),
+    initialized: wp.array(dtype=wp.int32),
+):
+    """Clear old candidates and set new ones - O(1) per world.
+
+    Tracks previous position to only clear the 4 cells that were set,
+    instead of clearing the entire mask.
+    """
+    i = wp.tid()
+    W = config.grid_width
+    H = config.grid_height
+
+    # Current position
+    cx = state.pos.x[i, 0]
+    cy = state.pos.y[i, 0]
+
+    # Clear previous candidates (only if initialized)
+    if initialized[i] != 0:
+        old_x = prev_x[i]
+        old_y = prev_y[i]
+        for a in range(4):
+            clear_x = old_x + delta[a, X]
+            clear_y = old_y + delta[a, Y]
+            # Bounds check before clearing
+            if clear_x >= 0 and clear_x < W and clear_y >= 0 and clear_y < H:
+                action_idx = clear_y * W + clear_x
+                action_mask.mask[i, action_idx] = 0
+
+    # Set new candidates
+    for a in range(4):
+        new_x = cx + delta[a, X]
+        new_y = cy + delta[a, Y]
+        blocked = is_blocked(state.terrain, W, H, i, new_x, new_y)
+        if not blocked:
+            action_idx = new_y * W + new_x
+            action_mask.mask[i, action_idx] = 1
+
+    # Store current position for next call
+    prev_x[i] = cx
+    prev_y[i] = cy
+    initialized[i] = 1
+
+
 # Action direction offsets: up, down, left, right - shape (4, 2)
 ACTION_DELTA = wp.array([[0, 1], [0, -1], [-1, 0], [1, 0]], dtype=wp.int32)
 
@@ -756,6 +840,63 @@ def legal_actions_nesw(state, action_mask, config):
     """Legal NESW actions using candidate generation. 1 = legal, 0 = blocked."""
     wp.launch(action_mask_system_nesw, dim=config.num_worlds,
               inputs=[state, config, action_mask, ACTION_DELTA])
+
+
+def legal_actions_sparse_nesw(state, action_mask, config):
+    """Legal actions in positional mask, but only NESW neighbors marked.
+
+    Action space is grid_size (positional encoding), but only 4 positions
+    are ever legal - the NESW neighbors of the current position.
+
+    Useful for spatial policy networks that output logits over the entire
+    grid but should only consider adjacent moves.
+    """
+    n = config.num_worlds
+    grid_size = config.grid_width * config.grid_height
+
+    # Clear mask to all zeros
+    wp.launch(action_mask_clear_kernel, dim=(n, grid_size),
+              inputs=[action_mask])
+
+    # Set only NESW neighbors as legal
+    wp.launch(action_mask_sparse_nesw_kernel, dim=n,
+              inputs=[state, config, action_mask, ACTION_DELTA])
+
+
+# Scratch buffers for turbo version (tracks previous positions)
+_turbo_scratch = {}
+
+
+def legal_actions_sparse_nesw_turbo(state, action_mask, config):
+    """Optimized sparse NESW - only clears previous 4 candidates.
+
+    Same as legal_actions_sparse_nesw but O(num_worlds) instead of
+    O(num_worlds * grid_size) by tracking previous positions.
+
+    First call clears the entire mask; subsequent calls only clear
+    the 4 cells from the previous position.
+    """
+    n = config.num_worlds
+    grid_size = config.grid_width * config.grid_height
+
+    # Lazy allocate scratch buffer for previous positions
+    key = (n, config.grid_width)
+    if key not in _turbo_scratch:
+        # First call - clear entire mask and init prev_pos
+        wp.launch(action_mask_clear_kernel, dim=(n, grid_size),
+                  inputs=[action_mask])
+        _turbo_scratch[key] = {
+            'prev_x': wp.zeros(n, dtype=wp.int32),
+            'prev_y': wp.zeros(n, dtype=wp.int32),
+            'initialized': wp.zeros(n, dtype=wp.int32),
+        }
+
+    scratch = _turbo_scratch[key]
+
+    # Clear old candidates and set new ones in single kernel
+    wp.launch(action_mask_sparse_nesw_turbo_kernel, dim=n,
+              inputs=[state, config, action_mask, ACTION_DELTA,
+                      scratch['prev_x'], scratch['prev_y'], scratch['initialized']])
 
 
 def info_capture(done_buf, state, info, config):
