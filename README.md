@@ -79,7 +79,7 @@ reward(state, reward_buf, config)         # S -> R
 termination(state, done_buf, config)      # S -> {0,1}
 obs(state, obs_buf, config)               # S -> O
 legal_actions(state, action_mask, config) # S -> valid actions
-reset(flags, state, config)               # Reset flagged worlds
+reset(reset_flags, state, config)         # Reset flagged worlds
 ```
 
 Compose via `create_mdp_from_module`:
@@ -116,6 +116,55 @@ Actions are always arrays. The `legal_actions` function computes valid actions f
 The dtype encodes the action type:
 - `int32` → discrete (mask is 0/1)
 - `float32` → continuous (always [-1, 1], environment scales internally)
+
+## MDP Module Interface
+
+Modules must conform to this interface for `create_mdp_from_module`:
+
+### Required Structs
+
+| Struct | Requirements |
+|--------|--------------|
+| State | `.allocate(config)` method |
+| Obs | `.allocate(config)` method |
+| ActionMask | `.allocate(config)` method |
+| Info | `.allocate(config)` method |
+
+### Required Functions
+
+| Function | Signature |
+|----------|-----------|
+| transition | `(state, action, config)` |
+| reward | `(state, reward_buf, config)` |
+| termination | `(state, done_buf, config)` |
+| reset | `(reset_flags, state, config)` |
+| obs | `(state, obs_buf, config)` |
+| legal_actions | `(state, action_mask, config)` |
+
+### Optional Functions
+
+| Function | Signature |
+|----------|-----------|
+| info_capture | `(done_buf, state, info, config)` |
+| decode_action | `(action, state, config)` |
+
+### Action Space Wrapper
+
+Use `wrap_action_space()` to remap action representations without changing game logic:
+
+```python
+# Inner MDP uses target positions as actions
+inner_mdp = create_mdp_from_module(gridworld_positions)
+
+# Wrap with NESW action interface
+wrapped_mdp = wrap_action_space(
+    inner_mdp,
+    decode_action=nesw_to_position,
+    legal_actions=compute_nesw_legal_actions,
+)
+```
+
+See `docs/action_space.md` for the composable action space pattern.
 
 ## MDP Registry
 

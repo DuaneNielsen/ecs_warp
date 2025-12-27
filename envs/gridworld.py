@@ -223,12 +223,25 @@ class Info:
 
 @wp.struct
 class ActionMask:
-    """Legal action mask: 1 = legal, 0 = illegal."""
-    mask: wp.array2d(dtype=wp.int32)  # (num_worlds, num_actions)
+    """Legal action mask for positional actions: 1 = legal, 0 = illegal."""
+    mask: wp.array2d(dtype=wp.int32)  # (num_worlds, grid_width * grid_height)
 
     @staticmethod
     def allocate(config: Config) -> 'ActionMask':
         am = ActionMask()
+        grid_size = config.grid_width * config.grid_height
+        am.mask = wp.zeros((config.num_worlds, grid_size), dtype=wp.int32)
+        return am
+
+
+@wp.struct
+class NeswActionMask:
+    """Legal action mask for NESW actions: 1 = legal, 0 = illegal."""
+    mask: wp.array2d(dtype=wp.int32)  # (num_worlds, 4)
+
+    @staticmethod
+    def allocate(config: Config) -> 'NeswActionMask':
+        am = NeswActionMask()
         am.mask = wp.ones((config.num_worlds, NUM_ACTIONS), dtype=wp.int32)
         return am
 
@@ -359,11 +372,30 @@ def movement_system(
     config: Config,
     delta: wp.array2d(dtype=wp.int32),
 ):
-    """System: Move entities based on action, respecting terrain."""
+    """System: Move entities based on NESW action, respecting terrain."""
     i = wp.tid()
     a = action[i]
     new_x = state.pos.x[i, 0] + delta[a, X]
     new_y = state.pos.y[i, 0] + delta[a, Y]
+
+    if not is_blocked(state.terrain, config.grid_width, config.grid_height, i, new_x, new_y):
+        state.pos.x[i, 0] = new_x
+        state.pos.y[i, 0] = new_y
+
+
+@wp.kernel
+def movement_system_positional(
+    action: wp.array(dtype=wp.int32),
+    state: State,
+    config: Config,
+):
+    """System: Move to target position encoded as action = y * width + x."""
+    i = wp.tid()
+    a = action[i]
+
+    # Decode positional action to (x, y)
+    new_x = a % config.grid_width
+    new_y = a // config.grid_width
 
     if not is_blocked(state.terrain, config.grid_width, config.grid_height, i, new_x, new_y):
         state.pos.x[i, 0] = new_x
@@ -570,18 +602,56 @@ def action_mask_system(
     state: State,
     config: Config,
     action_mask: ActionMask,
+):
+    """Compute positional legal action mask - 2D kernel (worlds, cells)."""
+    world, cell = wp.tid()
+
+    # Decode cell to (x, y)
+    x = cell % config.grid_width
+    y = cell // config.grid_width
+
+    blocked = is_blocked(state.terrain, config.grid_width, config.grid_height, world, x, y)
+    action_mask.mask[world, cell] = wp.where(blocked, 0, 1)
+
+
+@wp.kernel
+def action_mask_system_nesw(
+    state: State,
+    config: Config,
+    action_mask: NeswActionMask,
     delta: wp.array2d(dtype=wp.int32),
 ):
-    """Compute legal action mask from position and terrain lookup."""
+    """Compute NESW legal action mask using candidate generation."""
     i = wp.tid()
     px = state.pos.x[i, 0]
     py = state.pos.y[i, 0]
 
+    # Generate 4 candidates (current pos + delta), validate each
     for a in range(4):
         new_x = px + delta[a, X]
         new_y = py + delta[a, Y]
         blocked = is_blocked(state.terrain, config.grid_width, config.grid_height, i, new_x, new_y)
         action_mask.mask[i, a] = wp.where(blocked, 0, 1)
+
+
+@wp.kernel
+def decode_action_nesw_kernel(
+    action: wp.array(dtype=wp.int32),
+    state: State,
+    config: Config,
+    delta: wp.array2d(dtype=wp.int32),
+    out_action: wp.array(dtype=wp.int32),
+):
+    """Decode NESW action (0-3) to positional action (y * width + x)."""
+    i = wp.tid()
+    a = action[i]
+
+    # Current position + delta = target position
+    new_x = state.pos.x[i, 0] + delta[a, X]
+    new_y = state.pos.y[i, 0] + delta[a, Y]
+
+    # Encode as positional action
+    out_action[i] = new_y * config.grid_width + new_x
 
 
 # Action direction offsets: up, down, left, right - shape (4, 2)
@@ -593,9 +663,9 @@ ACTION_DELTA = wp.array([[0, 1], [0, -1], [-1, 0], [1, 0]], dtype=wp.int32)
 # =============================================================================
 
 def transition(state, action, config):
-    """Transition: move agent, increment episode length, check goals."""
+    """Transition: move to positional action (y * width + x), increment episode, check goals."""
     n = config.num_worlds
-    wp.launch(movement_system, dim=n, inputs=[action, state, config, ACTION_DELTA])
+    wp.launch(movement_system_positional, dim=n, inputs=[action, state, config])
     wp.launch(episode_step_system, dim=n, inputs=[state])
 
     # Tiled goal check - broadcast-map-reduce pattern
@@ -652,10 +722,40 @@ def image_obs(state, obs_buf: ImageObs, config):
     wp.launch(image_obs_system, dim=(n, grid_size), inputs=[state, config, obs_buf.data])
 
 
-def legal_actions(state, action_mask_buf, config):
-    """Legal actions: 1 = legal, 0 = blocked by wall or bounds."""
-    wp.launch(action_mask_system, dim=config.num_worlds,
-              inputs=[state, config, action_mask_buf, ACTION_DELTA])
+def legal_actions(state, action_mask, config):
+    """Legal actions: positional mask (grid_size). 1 = legal, 0 = blocked."""
+    n = config.num_worlds
+    grid_size = config.grid_width * config.grid_height
+    wp.launch(action_mask_system, dim=(n, grid_size),
+              inputs=[state, config, action_mask])
+
+
+# =============================================================================
+# NESW Action Space Wrapper Functions
+# =============================================================================
+
+# Scratch buffer for decode_action_nesw (allocated lazily)
+_nesw_scratch = {}
+
+
+def decode_action_nesw(action, state, config):
+    """Decode NESW action (0-3) to positional action (y * width + x)."""
+    n = config.num_worlds
+
+    # Lazy allocate scratch buffer for output
+    if n not in _nesw_scratch:
+        _nesw_scratch[n] = wp.zeros(n, dtype=wp.int32)
+    out_action = _nesw_scratch[n]
+
+    wp.launch(decode_action_nesw_kernel, dim=n,
+              inputs=[action, state, config, ACTION_DELTA, out_action])
+    return out_action
+
+
+def legal_actions_nesw(state, action_mask, config):
+    """Legal NESW actions using candidate generation. 1 = legal, 0 = blocked."""
+    wp.launch(action_mask_system_nesw, dim=config.num_worlds,
+              inputs=[state, config, action_mask, ACTION_DELTA])
 
 
 def info_capture(done_buf, state, info, config):

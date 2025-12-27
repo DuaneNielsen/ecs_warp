@@ -5,16 +5,42 @@ Provides a composable framework for building MDPs from separate
 state factory, transition, reward, termination, reset, and observation components.
 
 Convention-based module discovery:
-    Required functions in module:
-        - state_allocator(config) -> state  (or State class with .allocate method)
+    Required structs (with .allocate(config) method):
+        - State
+        - Obs
+        - ActionMask
+        - Info
+
+    Required functions:
         - transition(state, action, config)
         - reward(state, reward_buf, config)
         - termination(state, done_buf, config)
         - reset(reset_flags, state, config)
         - obs(state, obs_buf, config)
+        - legal_actions(state, action_mask, config)
 
-    Optional:
+    Optional functions:
         - info_capture(done_buf, state, info, config)
+        - decode_action(action, state, config) - for wrap_action_space
+
+Action Space Wrapper:
+    Use wrap_action_space() to remap action representations without changing
+    game logic. The inner MDP uses its native action format; the wrapper
+    translates external actions (e.g., NESW integers) to native format
+    (e.g., target positions).
+
+    Example:
+        # Inner MDP uses target positions as actions
+        inner_mdp = create_mdp_from_module(gridworld_positions)
+
+        # Wrap with NESW action interface
+        wrapped_mdp = wrap_action_space(
+            inner_mdp,
+            decode_action=nesw_to_position,
+            legal_actions=compute_nesw_legal_actions,
+        )
+
+    See docs/action_space.md for detailed patterns.
 
 Wrapper utilities:
     - extend_struct(base_struct, **extra_fields) -> extended struct
@@ -22,6 +48,7 @@ Wrapper utilities:
 """
 
 import warp as wp
+import inspect
 from types import ModuleType
 
 
@@ -239,7 +266,7 @@ def create_mdp(
         """Allocate state and all buffers, reset all worlds."""
         state = state_allocator(config)
         obs_buf = obs_allocator(config)
-        action_mask_buf = action_mask_allocator(config)
+        action_mask = action_mask_allocator(config)
         reward_buf = wp.zeros(config.num_worlds, dtype=wp.float32)
         done_buf = wp.zeros(config.num_worlds, dtype=wp.int32)
         info_buf = info_allocator(config)
@@ -250,11 +277,11 @@ def create_mdp(
 
         # Compute initial observations
         obs(state, obs_buf, config)
-        legal_actions(state, action_mask_buf, config)
+        legal_actions(state, action_mask, config)
 
-        return state, config, obs_buf, action_mask_buf, reward_buf, done_buf, info_buf
+        return state, config, obs_buf, action_mask, reward_buf, done_buf, info_buf
 
-    def step(state, action, config, obs_buf, action_mask_buf, reward_buf, done_buf, info_buf):
+    def step(state, action, config, obs_buf, action_mask, reward_buf, done_buf, info_buf):
         """Execute one MDP step with auto-reset."""
         # 1. Transition (modifies state)
         transition(state, action, config)
@@ -272,21 +299,188 @@ def create_mdp(
 
         # 5. Compute observations and legal actions (from post-reset state)
         obs(state, obs_buf, config)
-        legal_actions(state, action_mask_buf, config)
+        legal_actions(state, action_mask, config)
 
         return state
 
     return init, step
 
 
+def wrap_action_space(
+    inner_mdp,
+    decode_action,
+    legal_actions,
+    action_mask_allocator=None,
+):
+    """Wrap an MDP with action space remapping.
+
+    The action wrapper remaps action representations without touching game logic.
+    The inner MDP uses its native action format; the wrapper translates external
+    actions to native format.
+
+    Example: Inner MDP uses target positions, wrapper provides NESW interface:
+        - decode_action: NESW (0,1,2,3) -> target position
+        - legal_actions: generate NESW candidates, validate each
+
+    Args:
+        inner_mdp: (init, step) tuple from create_mdp
+        decode_action(action, state, config) -> native_action: Translate action format
+        legal_actions(state, action_mask, config): Compute legal actions for external format
+        action_mask_allocator(config) -> action_mask: Optional allocator for wrapper's
+            action mask. If None, reuses inner MDP's action mask (requires same size).
+
+    Returns:
+        (init, step) tuple with remapped action interface
+    """
+    inner_init, inner_step = inner_mdp
+
+    def init(config):
+        """Initialize MDP and compute initial legal actions."""
+        state, config, obs_buf, inner_action_mask, reward_buf, done_buf, info_buf = inner_init(config)
+
+        # Use wrapper's action mask if provided, otherwise reuse inner
+        if action_mask_allocator is not None:
+            action_mask = action_mask_allocator(config)
+        else:
+            action_mask = inner_action_mask
+
+        legal_actions(state, action_mask, config)
+        return state, config, obs_buf, action_mask, reward_buf, done_buf, info_buf
+
+    def step(state, action, config, obs_buf, action_mask, reward_buf, done_buf, info_buf):
+        """Execute step: decode action, call inner step, compute legal actions."""
+        # 1. Decode external action to native format
+        native_action = decode_action(action, state, config)
+
+        # 2. Call inner step with native action
+        inner_step(state, native_action, config, obs_buf, action_mask, reward_buf, done_buf, info_buf)
+
+        # 3. Recompute legal actions for the wrapped action space
+        legal_actions(state, action_mask, config)
+
+        return state
+
+    return init, step
+
+
+def _check_signature(func, expected_params: list[str], func_name: str) -> str | None:
+    """Check if function has expected parameter names.
+
+    Args:
+        func: The function to check
+        expected_params: List of expected parameter names
+        func_name: Name of function for error message
+
+    Returns:
+        Error message string if signature doesn't match, None if OK
+    """
+    try:
+        sig = inspect.signature(func)
+        actual_params = list(sig.parameters.keys())
+        if actual_params != expected_params:
+            return (f"{func_name} has signature ({', '.join(actual_params)}) "
+                    f"but expected ({', '.join(expected_params)})")
+    except (ValueError, TypeError):
+        # Can't inspect signature (e.g., built-in), skip check
+        pass
+    return None
+
+
+# Expected signatures for core MDP functions
+CORE_MDP_SIGNATURES = {
+    'transition': ['state', 'action', 'config'],
+    'reward': ['state', 'reward_buf', 'config'],
+    'termination': ['state', 'done_buf', 'config'],
+    'reset': ['reset_flags', 'state', 'config'],
+    'obs': ['state', 'obs_buf', 'config'],
+    'legal_actions': ['state', 'action_mask', 'config'],
+}
+
+# Expected signatures for action space wrapper functions (optional)
+ACTION_WRAPPER_SIGNATURES = {
+    'decode_action': ['action', 'state', 'config'],
+}
+
+# Optional function signatures
+OPTIONAL_SIGNATURES = {
+    'info_capture': ['done_buf', 'state', 'info', 'config'],
+}
+
+
+def validate_module_interface(module: ModuleType):
+    """Validate that a module conforms to the MDP interface.
+
+    Checks for required structs, functions, and their signatures.
+    Raises AttributeError with helpful message if anything is missing or wrong.
+
+    Args:
+        module: Module to validate
+
+    Returns:
+        dict with module info: {
+            'has_info_capture': bool,
+            'has_decode_action': bool,
+        }
+    """
+    errors = []
+
+    # Required structs with .allocate method
+    required_structs_with_allocate = ['State', 'Obs', 'ActionMask', 'Info']
+    for struct_name in required_structs_with_allocate:
+        if not hasattr(module, struct_name):
+            errors.append(f"Missing struct: {struct_name}")
+        else:
+            struct = getattr(module, struct_name)
+            if not hasattr(struct, 'allocate'):
+                errors.append(f"Struct {struct_name} must have .allocate(config) method")
+
+    # Required core MDP functions with signature checks
+    for func_name, expected_params in CORE_MDP_SIGNATURES.items():
+        if not hasattr(module, func_name):
+            errors.append(f"Missing core function: {func_name}({', '.join(expected_params)})")
+        else:
+            func = getattr(module, func_name)
+            sig_error = _check_signature(func, expected_params, func_name)
+            if sig_error:
+                errors.append(sig_error)
+
+    # Optional: action wrapper functions - check signature if present
+    has_decode_action = hasattr(module, 'decode_action')
+    if has_decode_action:
+        func = getattr(module, 'decode_action')
+        sig_error = _check_signature(func, ACTION_WRAPPER_SIGNATURES['decode_action'], 'decode_action')
+        if sig_error:
+            errors.append(sig_error)
+
+    # Optional functions - check signature if present
+    has_info_capture = hasattr(module, 'info_capture')
+    if has_info_capture:
+        func = getattr(module, 'info_capture')
+        sig_error = _check_signature(func, OPTIONAL_SIGNATURES['info_capture'], 'info_capture')
+        if sig_error:
+            errors.append(sig_error)
+
+    if errors:
+        error_msg = f"Module {module.__name__} does not conform to MDP interface:\n"
+        error_msg += "\n".join(f"  - {e}" for e in errors)
+        raise AttributeError(error_msg)
+
+    return {
+        'has_info_capture': has_info_capture,
+        'has_decode_action': has_decode_action,
+    }
+
+
 def create_mdp_from_module(module: ModuleType, obs=None, legal_actions=None):
     """Create an MDP from a module using naming conventions.
 
-    Required module attributes:
-        - State.allocate(config) - state allocator
-        - Obs.allocate(config) - observation buffer allocator
-        - ActionMask.allocate(config) - action mask buffer allocator
-        - Info.allocate(config) - info buffer allocator
+    Required module structs (with .allocate(config) method):
+        - State
+        - Obs
+        - ActionMask
+        - Info
+
+    Required module functions:
         - transition(state, action, config)
         - reward(state, reward_buf, config)
         - termination(state, done_buf, config)
@@ -294,11 +488,12 @@ def create_mdp_from_module(module: ModuleType, obs=None, legal_actions=None):
         - obs(state, obs_buf, config)
         - legal_actions(state, action_mask, config)
 
-    Optional:
+    Optional module functions:
         - info_capture(done_buf, state, info, config)
+        - decode_action(action, state, config) - for wrap_action_space
 
     Args:
-        module: Module containing MDP functions
+        module: Module containing MDP components
         obs: Override observation function (default: module.obs)
         legal_actions: Override legal actions function (default: module.legal_actions)
 
@@ -309,6 +504,9 @@ def create_mdp_from_module(module: ModuleType, obs=None, legal_actions=None):
             init(config) -> (state, config, obs, action_mask, reward, done, info)
             step(state, action, config, obs, action_mask, reward, done, info) -> state
     """
+    # Validate module interface
+    module_info = validate_module_interface(module)
+
     # Add clone method to structs if not already present
     for struct_name in ['State', 'Obs', 'Info']:
         if hasattr(module, struct_name):
@@ -318,24 +516,17 @@ def create_mdp_from_module(module: ModuleType, obs=None, legal_actions=None):
 
     # Get allocators from module structs
     def get_allocator(struct_name):
-        if hasattr(module, struct_name):
-            struct = getattr(module, struct_name)
-            if hasattr(struct, 'allocate'):
-                return struct.allocate
-        raise AttributeError(f"Module {module.__name__} must define '{struct_name}.allocate'")
+        struct = getattr(module, struct_name)
+        return struct.allocate
 
     state_allocator = get_allocator('State')
     obs_allocator = get_allocator('Obs')
     action_mask_allocator = get_allocator('ActionMask')
     info_allocator = get_allocator('Info')
 
-    # Required functions
-    required = ['transition', 'reward', 'termination', 'reset', 'obs', 'legal_actions']
-    funcs = {}
-    for name in required:
-        if not hasattr(module, name):
-            raise AttributeError(f"Module {module.__name__} must define '{name}'")
-        funcs[name] = getattr(module, name)
+    # Get required functions
+    funcs = {name: getattr(module, name) for name in
+             ['transition', 'reward', 'termination', 'reset', 'obs', 'legal_actions']}
 
     # Apply overrides
     if obs is not None:
