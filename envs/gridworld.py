@@ -746,7 +746,7 @@ ACTION_DELTA = wp.array([[0, 1], [0, -1], [-1, 0], [1, 0]], dtype=wp.int32)
 # MDP Functions (convention-based naming for create_mdp_from_module)
 # =============================================================================
 
-def transition(state, action, config):
+def transition_f(state, action, config):
     """Transition: move to positional action (y * width + x), increment episode, check goals."""
     n = config.num_worlds
     wp.launch(movement_system_positional, dim=n, inputs=[action, state, config])
@@ -761,17 +761,17 @@ def transition(state, action, config):
     )
 
 
-def reward(state, reward_buf, config):
+def reward_f(state, reward, config):
     """Reward: +1 for goal, -1 for lava, 0 otherwise."""
-    wp.launch(reward_system, dim=config.num_worlds, inputs=[state, config, reward_buf])
+    wp.launch(reward_system, dim=config.num_worlds, inputs=[state, config, reward])
 
 
-def termination(state, done_buf, config):
+def termination_f(state, done, config):
     """Termination: done if on goal or lava."""
-    wp.launch(terminated_system, dim=config.num_worlds, inputs=[state, config, done_buf])
+    wp.launch(terminated_system, dim=config.num_worlds, inputs=[state, config, done])
 
 
-def reset(reset_flags, state, config):
+def reset_f(reset_flags, state, config):
     """Reset: copy from config to state for flagged worlds."""
     n = config.num_worlds
     grid_size = config.grid_width * config.grid_height
@@ -789,24 +789,24 @@ def reset(reset_flags, state, config):
                       state.goals.x, state.goals.y])
 
 
-def obs(state, obs_buf, config):
+def obs_f(state, obs, config):
     """Observation: normalized (x, y) position."""
-    wp.launch(obs_system, dim=config.num_worlds, inputs=[state, config, obs_buf])
+    wp.launch(obs_system, dim=config.num_worlds, inputs=[state, config, obs])
 
 
-def obs_flat(state, obs_buf: FlatObs, config):
-    """Observation: normalized (x, y) as flat 2D array for JAX."""
-    wp.launch(obs_flat_system, dim=config.num_worlds, inputs=[state, config, obs_buf.data])
+def obs_flat_f(state, obs: FlatObs, config):
+    """Observation: one-hot position encoding as flat 2D array for JAX."""
+    wp.launch(obs_flat_system, dim=config.num_worlds, inputs=[state, config, obs.data])
 
 
-def image_obs(state, obs_buf: ImageObs, config):
+def image_obs_f(state, obs: ImageObs, config):
     """Observation: multi-channel image (walls, agent, goals, lava)."""
     n = config.num_worlds
     grid_size = config.grid_width * config.grid_height
-    wp.launch(image_obs_system, dim=(n, grid_size), inputs=[state, config, obs_buf.data])
+    wp.launch(image_obs_system, dim=(n, grid_size), inputs=[state, config, obs.data])
 
 
-def legal_actions(state, action_mask, config):
+def legal_actions_f(state, action_mask, config):
     """Legal actions: positional mask (grid_size). 1 = legal, 0 = blocked."""
     n = config.num_worlds
     grid_size = config.grid_width * config.grid_height
@@ -822,7 +822,7 @@ def legal_actions(state, action_mask, config):
 _nesw_scratch = {}
 
 
-def decode_action_nesw(action, state, config):
+def decode_action_nesw_f(action, state, config):
     """Decode NESW action (0-3) to positional action (y * width + x)."""
     n = config.num_worlds
 
@@ -836,13 +836,13 @@ def decode_action_nesw(action, state, config):
     return out_action
 
 
-def legal_actions_nesw(state, action_mask, config):
+def legal_actions_nesw_f(state, action_mask, config):
     """Legal NESW actions using candidate generation. 1 = legal, 0 = blocked."""
     wp.launch(action_mask_system_nesw, dim=config.num_worlds,
               inputs=[state, config, action_mask, ACTION_DELTA])
 
 
-def legal_actions_sparse_nesw(state, action_mask, config):
+def legal_actions_sparse_nesw_f(state, action_mask, config):
     """Legal actions in positional mask, but only NESW neighbors marked.
 
     Action space is grid_size (positional encoding), but only 4 positions
@@ -867,10 +867,10 @@ def legal_actions_sparse_nesw(state, action_mask, config):
 _turbo_scratch = {}
 
 
-def legal_actions_sparse_nesw_turbo(state, action_mask, config):
+def legal_actions_sparse_nesw_turbo_f(state, action_mask, config):
     """Optimized sparse NESW - only clears previous 4 candidates.
 
-    Same as legal_actions_sparse_nesw but O(num_worlds) instead of
+    Same as legal_actions_sparse_nesw_f but O(num_worlds) instead of
     O(num_worlds * grid_size) by tracking previous positions.
 
     First call clears the entire mask; subsequent calls only clear
@@ -899,10 +899,10 @@ def legal_actions_sparse_nesw_turbo(state, action_mask, config):
                       scratch['prev_x'], scratch['prev_y'], scratch['initialized']])
 
 
-def info_capture(done_buf, state, info, config):
+def info_capture_f(done, state, info, config):
     """Capture terminal info before reset."""
     wp.launch(info_capture_system, dim=config.num_worlds,
-              inputs=[done_buf, state, info])
+              inputs=[done, state, info])
 
 
 # =============================================================================

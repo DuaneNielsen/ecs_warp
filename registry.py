@@ -20,6 +20,8 @@ Usage:
 from typing import Callable, Any, Optional
 from dataclasses import dataclass
 
+from core.spec import ObservationSpec, ActionSpec, infer_obs_spec, action_spec
+
 
 # =============================================================================
 # MDP Spec - what the registry returns
@@ -39,11 +41,22 @@ class MDPSpec:
     config: Any
     module: Any  # Original module (for Obs, Info struct access)
 
-    # Metadata for wrappers
+    # Environment specs
     num_envs: int
-    obs_dim: int
-    num_actions: int
+    observation_spec: ObservationSpec
+    action_spec: ActionSpec
     max_steps: Optional[int] = None
+
+    # Backward compatibility properties
+    @property
+    def obs_dim(self) -> int:
+        """Observation dimension (flattened size)."""
+        return self.observation_spec.size
+
+    @property
+    def num_actions(self) -> int:
+        """Total number of discrete actions."""
+        return self.action_spec.n
 
 
 # =============================================================================
@@ -129,14 +142,17 @@ def _make_gridworld(
     # Create MDP functions
     init_fn, step_fn = create_mdp_from_module(gridworld)
 
+    # Infer observation spec from allocator
+    observation_spec = infer_obs_spec(gridworld.FlatObs.allocate, config)
+
     return MDPSpec(
         init=init_fn,
         step=step_fn,
         config=config,
         module=gridworld,
         num_envs=num_envs,
-        obs_dim=w * h,  # one-hot position encoding
-        num_actions=4,  # up, down, left, right
+        observation_spec=observation_spec,
+        action_spec=action_spec(4),  # NESW
         max_steps=max_steps,
     )
 

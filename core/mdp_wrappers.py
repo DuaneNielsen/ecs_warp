@@ -92,20 +92,20 @@ def time_limit(base_module, max_steps: int = 1000):
     ExtendedState.allocate = staticmethod(extended_allocate)
 
     # Wrap transition to increment counter
-    def transition(state, action, config):
-        base_module.transition(state, action, config)
+    def transition_f(state, action, config):
+        base_module.transition_f(state, action, config)
         wp.launch(_increment_step_count, dim=config.num_worlds,
                   inputs=[state.step_count])
 
     # Wrap termination to check time limit
-    def termination(state, done_buf, config):
-        base_module.termination(state, done_buf, config)
+    def termination_f(state, done, config):
+        base_module.termination_f(state, done, config)
         wp.launch(_check_time_limit, dim=config.num_worlds,
-                  inputs=[state.step_count, max_steps, done_buf])
+                  inputs=[state.step_count, max_steps, done])
 
     # Wrap reset to also reset step counter
-    def reset(reset_flags, state, config):
-        base_module.reset(reset_flags, state, config)
+    def reset_f(reset_flags, state, config):
+        base_module.reset_f(reset_flags, state, config)
         wp.launch(_reset_step_count, dim=config.num_worlds,
                   inputs=[reset_flags, state.step_count])
 
@@ -117,15 +117,15 @@ def time_limit(base_module, max_steps: int = 1000):
         Obs=base_module.Obs,
         ActionMask=base_module.ActionMask,
         Info=base_module.Info,
-        transition=transition,
-        reward=base_module.reward,
-        termination=termination,
-        reset=reset,
-        obs=base_module.obs,
-        legal_actions=base_module.legal_actions,
-        # Pass through optional info_capture if present
-        **({"info_capture": base_module.info_capture}
-           if hasattr(base_module, "info_capture") else {}),
+        transition_f=transition_f,
+        reward_f=base_module.reward_f,
+        termination_f=termination_f,
+        reset_f=reset_f,
+        obs_f=base_module.obs_f,
+        legal_actions_f=base_module.legal_actions_f,
+        # Pass through optional info_capture_f if present
+        **({"info_capture_f": base_module.info_capture_f}
+           if hasattr(base_module, "info_capture_f") else {}),
     )
 
 
@@ -211,32 +211,32 @@ def log_episodes(base_module):
     ExtendedState.allocate = staticmethod(extended_allocate)
 
     # Store reward buffer reference for use in custom info_capture
-    _reward_buf = [None]
-    _done_buf = [None]
+    _reward = [None]
+    _done = [None]
 
     # Wrap reward to capture buffer reference and update stats
-    def reward(state, reward_buf, config):
-        _reward_buf[0] = reward_buf
-        base_module.reward(state, reward_buf, config)
+    def reward_f(state, reward, config):
+        _reward[0] = reward
+        base_module.reward_f(state, reward, config)
 
     # Wrap termination to capture done buffer and update stats
-    def termination(state, done_buf, config):
-        _done_buf[0] = done_buf
-        base_module.termination(state, done_buf, config)
+    def termination_f(state, done, config):
+        _done[0] = done
+        base_module.termination_f(state, done, config)
         # Update episode stats after reward and done are computed
         wp.launch(
             _update_episode_stats,
             dim=config.num_worlds,
             inputs=[
-                _reward_buf[0], done_buf,
+                _reward[0], done,
                 state.episode_return, state.episode_length,
                 state.returned_episode_return, state.returned_episode_length,
             ],
         )
 
     # Wrap reset to clear episode stats
-    def reset(reset_flags, state, config):
-        base_module.reset(reset_flags, state, config)
+    def reset_f(reset_flags, state, config):
+        base_module.reset_f(reset_flags, state, config)
         wp.launch(
             _reset_episode_stats,
             dim=config.num_worlds,
@@ -250,12 +250,12 @@ def log_episodes(base_module):
         Obs=base_module.Obs,
         ActionMask=base_module.ActionMask,
         Info=base_module.Info,
-        transition=base_module.transition,
-        reward=reward,
-        termination=termination,
-        reset=reset,
-        obs=base_module.obs,
-        legal_actions=base_module.legal_actions,
-        **({"info_capture": base_module.info_capture}
-           if hasattr(base_module, "info_capture") else {}),
+        transition_f=base_module.transition_f,
+        reward_f=reward_f,
+        termination_f=termination_f,
+        reset_f=reset_f,
+        obs_f=base_module.obs_f,
+        legal_actions_f=base_module.legal_actions_f,
+        **({"info_capture_f": base_module.info_capture_f}
+           if hasattr(base_module, "info_capture_f") else {}),
     )

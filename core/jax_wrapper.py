@@ -1,31 +1,153 @@
-"""JAX wrapper for Warp-based MDPs.
+"""JAX wrappers for Warp-based MDPs.
 
-Adapts our stateless MDP interface to the Gymnax interface used by PureJaxRL.
+Two interfaces:
 
-Usage:
-    from envs.jax_wrapper import WarpEnvWrapper, LogWrapper
-    from envs import gridworld, gridworld_levels
+1. Native jax_callable (GPU-only, no CPU round-trip):
+    from core.jax_wrapper import create_jax_step
 
-    # Create wrapper
-    env = WarpEnvWrapper(mdp_module=gridworld, config=config, obs_dim=2)
-    env = LogWrapper(env)  # optional episode logging
+    initial_obs, step_fn = create_jax_step(mdp, obs_dim)
+    next_obs, reward, done, returned_returns = step_fn(action)
 
-    # Use with PureJaxRL
+2. Gymnax-compatible (for PureJaxRL):
+    from core.jax_wrapper import GymnaxEnvWrapper, LogWrapper
+
+    env = GymnaxEnvWrapper(mdp_module=gridworld, config=config, obs_dim=2)
+    env = LogWrapper(env)
     obs, state = env.reset(jax.random.PRNGKey(0))
     obs, state, reward, done, info = env.step(key, state, action)
-
-For image observations, use the obs override in create_mdp_from_module:
-    init, step = create_mdp_from_module(gridworld, obs=gridworld.image_obs)
-    obs_buf = gridworld.ImageObs.allocate(config)
 """
 
 import jax
 import jax.numpy as jnp
 import warp as wp
-from typing import Any, Tuple, Optional
+from warp.jax_experimental import jax_callable
+from typing import Any, Tuple, Optional, Callable
 from dataclasses import dataclass
 
 from core.mdp_core import create_mdp_from_module
+from core.mdp_wrappers import log_episodes
+from registry import MDPSpec
+
+
+# =============================================================================
+# Kernel for int32 to float32 conversion (done flags)
+# =============================================================================
+
+@wp.kernel
+def _copy_int_to_float(src: wp.array(dtype=wp.int32), dst: wp.array(dtype=wp.float32)):
+    """Convert int32 done flags to float32 for JAX."""
+    i = wp.tid()
+    dst[i] = wp.float32(src[i])
+
+
+# =============================================================================
+# Native jax_callable wrapper (GPU-only integration)
+# =============================================================================
+
+def create_jax_step(
+    mdp: MDPSpec,
+    obs_fn: Optional[Callable] = None,
+    obs_struct: Optional[Any] = None,
+) -> Tuple[jnp.ndarray, Callable]:
+    """Create a JAX-callable step function from an MDPSpec.
+
+    Uses jax_callable for GPU-only integration (no CPU round-trips).
+    Automatically wraps with log_episodes for episode tracking.
+
+    Args:
+        mdp: MDPSpec from registry.make()
+        obs_fn: Optional observation function override (default: module.obs_flat_f)
+        obs_struct: Optional observation struct override (default: module.FlatObs)
+
+    Returns:
+        (initial_obs, step_fn) where:
+            initial_obs: JAX array (num_envs, obs_dim)
+            step_fn(action) -> (obs, reward, done, returned_returns)
+
+    Example:
+        from registry import make
+        from core.jax_wrapper import create_jax_step
+
+        mdp = make("gridworld-maze-v0", num_envs=64)
+        initial_obs, step_fn = create_jax_step(mdp)
+
+        # In training loop:
+        next_obs, reward, done, returned_returns = step_fn(action)
+    """
+    num_envs = mdp.num_envs
+    obs_dim = mdp.obs_dim
+
+    # Wrap with log_episodes for episode tracking
+    wrapped_module = log_episodes(mdp.module)
+
+    # Use flat obs by default (for JAX integration)
+    if obs_fn is None:
+        obs_fn = mdp.module.obs_flat_f
+    if obs_struct is None:
+        obs_struct = mdp.module.FlatObs
+
+    # Override Obs struct for allocator
+    wrapped_module.Obs = obs_struct
+
+    # Create MDP functions with obs override
+    init_fn, step_fn = create_mdp_from_module(wrapped_module, obs_f=obs_fn)
+
+    # Initialize MDP - allocates state and all buffers
+    state, mdp_config, obs_buf, action_mask_buf, reward_buf, done_buf, info_buf = init_fn(mdp.config)
+    warp_state = [state]  # Mutable reference for step updates
+
+    # Define jax_callable step function
+    def jax_step_func(
+        action: wp.array(dtype=wp.int32),
+        # Outputs (allocated by jax_callable)
+        obs_out: wp.array2d(dtype=wp.float32),
+        reward_out: wp.array(dtype=wp.float32),
+        done_out: wp.array(dtype=wp.float32),
+        returned_returns_out: wp.array(dtype=wp.float32),
+    ):
+        """Step MDP and copy outputs to JAX-allocated buffers."""
+        warp_state[0] = step_fn(
+            warp_state[0], action, mdp_config,
+            obs_buf, action_mask_buf, reward_buf, done_buf, info_buf
+        )
+        wp.copy(obs_out, obs_buf.data)
+        wp.copy(reward_out, reward_buf)
+        wp.launch(_copy_int_to_float, dim=num_envs, inputs=[done_buf, done_out])
+        wp.copy(returned_returns_out, warp_state[0].returned_episode_return)
+
+    jax_step = jax_callable(jax_step_func, num_outputs=4)
+
+    output_dims = {
+        "obs_out": (num_envs, obs_dim),
+        "reward_out": (num_envs,),
+        "done_out": (num_envs,),
+        "returned_returns_out": (num_envs,),
+    }
+
+    def env_step(action: jnp.ndarray) -> Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray]:
+        """Step environment via jax_callable (GPU-only).
+
+        Args:
+            action: JAX int32 array (num_envs,)
+
+        Returns:
+            obs: (num_envs, obs_dim) float32
+            reward: (num_envs,) float32
+            done: (num_envs,) float32
+            returned_returns: (num_envs,) float32 - episode returns when done
+        """
+        obs, reward, done, returned_returns = jax_step(action, output_dims=output_dims)
+        return obs, reward, done, returned_returns
+
+    # Initial observation via DLPack (stays on GPU)
+    initial_obs = jax.dlpack.from_dlpack(obs_buf.data)
+
+    return initial_obs, env_step
+
+
+# =============================================================================
+# Gymnax-compatible wrapper (for PureJaxRL)
+# =============================================================================
 
 
 @dataclass
@@ -34,7 +156,7 @@ class EnvParams:
     pass
 
 
-class WarpEnvWrapper:
+class GymnaxEnvWrapper:
     """Wraps a Warp MDP module to Gymnax-compatible interface.
 
     Gymnax interface:
@@ -43,6 +165,8 @@ class WarpEnvWrapper:
 
     Note: The key parameter is ignored since Warp MDPs are deterministic.
     Vectorization is built into the Warp kernels (num_worlds), not via vmap.
+
+    For GPU-only integration without Gymnax overhead, use create_jax_step() instead.
     """
 
     def __init__(
@@ -115,7 +239,7 @@ class WarpEnvWrapper:
         state = self.init_fn(self.config)
 
         # Get initial observations
-        self.mdp_module.obs(state, self._obs_buf, self.config)
+        self.mdp_module.obs_f(state, self._obs_buf, self.config)
         wp.synchronize()
 
         obs = self._obs_to_jax()
@@ -201,9 +325,12 @@ class LogWrapper:
     """Wraps environment to log episode returns and lengths.
 
     Compatible with PureJaxRL's LogWrapper pattern.
+    For use with GymnaxEnvWrapper only.
+
+    Note: create_jax_step() has built-in episode logging via log_episodes wrapper.
     """
 
-    def __init__(self, env: WarpEnvWrapper):
+    def __init__(self, env: GymnaxEnvWrapper):
         self._env = env
         self.num_envs = env.num_envs
         self.obs_dim = env.obs_dim

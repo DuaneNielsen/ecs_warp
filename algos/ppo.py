@@ -4,7 +4,7 @@ Uses jax_callable for GPU-only integration (no CPU round-trips).
 Uses native log_episodes wrapper for episode tracking.
 
 Key patterns:
-- jax_callable wraps Warp step function as JAX primitive (data stays on GPU)
+- create_jax_step wraps Warp step function as JAX primitive (data stays on GPU)
 - Warp state held in closure (not passed through JAX)
 - log_episodes wrapper tracks episode returns/lengths natively in Warp
 """
@@ -14,21 +14,12 @@ import flax.linen as nn
 import numpy as np
 import optax
 import warp as wp
-from warp.jax_experimental import jax_callable
 from flax.linen.initializers import constant, orthogonal
 from flax.training.train_state import TrainState
 import distrax
 
-from registry import make, MDPSpec
-from core.mdp_wrappers import log_episodes
-from core.mdp_core import create_mdp_from_module
-
-
-# Kernel for int32 to float32 conversion
-@wp.kernel
-def _copy_int_to_float(src: wp.array(dtype=wp.int32), dst: wp.array(dtype=wp.float32)):
-    i = wp.tid()
-    dst[i] = wp.float32(src[i])
+from registry import make
+from core.jax_wrapper import create_jax_step
 
 
 class ActorCritic(nn.Module):
@@ -75,63 +66,15 @@ def make_train(config):
     )
 
     # ==========================================================================
-    # Native Warp MDP setup with log_episodes wrapper
+    # Native Warp MDP setup via create_jax_step
     # ==========================================================================
     mdp = make(config["ENV_NAME"], num_envs=config["NUM_ENVS"])
     num_envs = mdp.num_envs
     obs_dim = mdp.obs_dim
     num_actions = mdp.num_actions
 
-    # Wrap module with log_episodes, use flat obs for JAX integration
-    wrapped_module = log_episodes(mdp.module)
-    wrapped_module.Obs = mdp.module.FlatObs  # Use flat obs for JAX
-    init_fn, step_fn = create_mdp_from_module(
-        wrapped_module,
-        obs=mdp.module.obs_flat,
-    )
-
-    # Initialize MDP once - allocates state and all buffers, computes initial obs
-    state, mdp_config, obs_buf, action_mask_buf, reward_buf, done_buf, info_buf = init_fn(mdp.config)
-    warp_state = [state]  # Mutable reference for step updates
-
-    # ==========================================================================
-    # JAX-callable step (GPU-only, no CPU round-trip)
-    # ==========================================================================
-
-    def jax_step_func(
-        action: wp.array(dtype=wp.int32),
-        # Outputs (allocated by jax_callable)
-        obs_out: wp.array2d(dtype=wp.float32),
-        reward_out: wp.array(dtype=wp.float32),
-        done_out: wp.array(dtype=wp.float32),
-        returned_returns_out: wp.array(dtype=wp.float32),
-    ):
-        """Step MDP and copy outputs."""
-        warp_state[0] = step_fn(
-            warp_state[0], action, mdp_config,
-            obs_buf, action_mask_buf, reward_buf, done_buf, info_buf
-        )
-        wp.copy(obs_out, obs_buf.data)
-        wp.copy(reward_out, reward_buf)
-        wp.launch(_copy_int_to_float, dim=num_envs, inputs=[done_buf, done_out])
-        wp.copy(returned_returns_out, warp_state[0].returned_episode_return)
-
-    jax_step = jax_callable(jax_step_func, num_outputs=4)
-
-    output_dims = {
-        "obs_out": (num_envs, obs_dim),
-        "reward_out": (num_envs,),
-        "done_out": (num_envs,),
-        "returned_returns_out": (num_envs,),
-    }
-
-    def env_step(action):
-        """Step environment via jax_callable (GPU-only)."""
-        obs, reward, done, returned_returns = jax_step(action, output_dims=output_dims)
-        return obs, reward, done, returned_returns
-
-    # Initial observation (from init_fn, stays on GPU via DLPack)
-    initial_obs = jax.dlpack.from_dlpack(obs_buf.data)
+    # Create JAX-callable step function (GPU-only, no CPU round-trip)
+    initial_obs, env_step = create_jax_step(mdp)
 
     # ==========================================================================
     # Network and optimizer
@@ -355,12 +298,12 @@ if __name__ == "__main__":
         "VF_COEF": 0.5,
         "MAX_GRAD_NORM": 0.5,
         "ACTIVATION": "tanh",
-        "ENV_NAME": "gridworld-maze-v0",
+        "ENV_NAME": "gridworld-32x32-v0",
         "ANNEAL_LR": True,
         "DEBUG": True,
     }
 
-    rng = jax.random.PRNGKey(30)
+    rng = jax.random.PRNGKey(42)
     train_fn = make_train(config)
 
     num_updates = int(config["TOTAL_TIMESTEPS"] // config["NUM_STEPS"] // config["NUM_ENVS"])
@@ -382,3 +325,9 @@ if __name__ == "__main__":
     print("\nLearning curve:")
     for i in range(0, len(mean_returns), max(1, len(mean_returns) // 6)):
         print(f"  update {i:3d}: {mean_returns[i]:.2f}")
+
+    # Force clean exit to avoid JAX/Warp DLPack cleanup race condition
+    wp.synchronize()
+    jax.clear_caches()
+    import os
+    os._exit(0)

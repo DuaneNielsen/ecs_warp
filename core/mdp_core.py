@@ -11,17 +11,17 @@ Convention-based module discovery:
         - ActionMask
         - Info
 
-    Required functions:
-        - transition(state, action, config)
-        - reward(state, reward_buf, config)
-        - termination(state, done_buf, config)
-        - reset(reset_flags, state, config)
-        - obs(state, obs_buf, config)
-        - legal_actions(state, action_mask, config)
+    Required functions (postfixed with _f, data params named directly):
+        - transition_f(state, action, config)
+        - reward_f(state, reward, config)
+        - termination_f(state, done, config)
+        - reset_f(reset_flags, state, config)
+        - obs_f(state, obs, config)
+        - legal_actions_f(state, action_mask, config)
 
     Optional functions:
-        - info_capture(done_buf, state, info, config)
-        - decode_action(action, state, config) - for wrap_action_space
+        - info_capture_f(done, state, info, config)
+        - decode_action_f(action, state, config) - for wrap_action_space
 
 Action Space Wrapper:
     Use wrap_action_space() to remap action representations without changing
@@ -233,28 +233,28 @@ def create_mdp(
     obs_allocator,
     action_mask_allocator,
     info_allocator,
-    transition,
-    reward,
-    termination,
-    reset,
-    obs,
-    legal_actions,
-    info_capture=None,
+    transition_f,
+    reward_f,
+    termination_f,
+    reset_f,
+    obs_f,
+    legal_actions_f,
+    info_capture_f=None,
 ):
     """Create an MDP with init and step functions by composing components.
 
     Args:
         state_allocator(config) -> state: Allocate state arrays
-        obs_allocator(config) -> obs_buf: Allocate observation buffer
+        obs_allocator(config) -> obs: Allocate observation buffer
         action_mask_allocator(config) -> action_mask: Allocate action mask buffer
         info_allocator(config) -> info: Allocate info buffer
-        transition(state, action, config): Modify state based on action
-        reward(state, reward_buf, config): Compute rewards from state
-        termination(state, done_buf, config): Compute done flags from state
-        reset(reset_flags, state, config): Reset flagged worlds from config
-        obs(state, obs_buf, config): Compute observations from state
-        legal_actions(state, action_mask, config): Compute legal action mask from state
-        info_capture(done_buf, state, info, config): Optional - capture info before reset
+        transition_f(state, action, config): Modify state based on action
+        reward_f(state, reward, config): Compute rewards from state
+        termination_f(state, done, config): Compute done flags from state
+        reset_f(reset_flags, state, config): Reset flagged worlds from config
+        obs_f(state, obs, config): Compute observations from state
+        legal_actions_f(state, action_mask, config): Compute legal action mask from state
+        info_capture_f(done, state, info, config): Optional - capture info before reset
 
     Returns:
         (init, step) tuple:
@@ -265,41 +265,41 @@ def create_mdp(
     def init(config):
         """Allocate state and all buffers, reset all worlds."""
         state = state_allocator(config)
-        obs_buf = obs_allocator(config)
+        obs = obs_allocator(config)
         action_mask = action_mask_allocator(config)
-        reward_buf = wp.zeros(config.num_worlds, dtype=wp.float32)
-        done_buf = wp.zeros(config.num_worlds, dtype=wp.int32)
-        info_buf = info_allocator(config)
+        reward = wp.zeros(config.num_worlds, dtype=wp.float32)
+        done = wp.zeros(config.num_worlds, dtype=wp.int32)
+        info = info_allocator(config)
 
         # Reset all worlds
         reset_flags = wp.ones(config.num_worlds, dtype=wp.int32)
-        reset(reset_flags, state, config)
+        reset_f(reset_flags, state, config)
 
         # Compute initial observations
-        obs(state, obs_buf, config)
-        legal_actions(state, action_mask, config)
+        obs_f(state, obs, config)
+        legal_actions_f(state, action_mask, config)
 
-        return state, config, obs_buf, action_mask, reward_buf, done_buf, info_buf
+        return state, config, obs, action_mask, reward, done, info
 
-    def step(state, action, config, obs_buf, action_mask, reward_buf, done_buf, info_buf):
+    def step(state, action, config, obs, action_mask, reward, done, info):
         """Execute one MDP step with auto-reset."""
         # 1. Transition (modifies state)
-        transition(state, action, config)
+        transition_f(state, action, config)
 
         # 2. Compute reward and termination (read state)
-        reward(state, reward_buf, config)
-        termination(state, done_buf, config)
+        reward_f(state, reward, config)
+        termination_f(state, done, config)
 
         # 3. Capture terminal info before reset (optional)
-        if info_capture is not None:
-            info_capture(done_buf, state, info_buf, config)
+        if info_capture_f is not None:
+            info_capture_f(done, state, info, config)
 
         # 4. Reset terminated worlds
-        reset(done_buf, state, config)
+        reset_f(done, state, config)
 
         # 5. Compute observations and legal actions (from post-reset state)
-        obs(state, obs_buf, config)
-        legal_actions(state, action_mask, config)
+        obs_f(state, obs, config)
+        legal_actions_f(state, action_mask, config)
 
         return state
 
@@ -308,8 +308,8 @@ def create_mdp(
 
 def wrap_action_space(
     inner_mdp,
-    decode_action,
-    legal_actions,
+    decode_action_f,
+    legal_actions_f,
     action_mask_allocator=None,
 ):
     """Wrap an MDP with action space remapping.
@@ -319,13 +319,13 @@ def wrap_action_space(
     actions to native format.
 
     Example: Inner MDP uses target positions, wrapper provides NESW interface:
-        - decode_action: NESW (0,1,2,3) -> target position
-        - legal_actions: generate NESW candidates, validate each
+        - decode_action_f: NESW (0,1,2,3) -> target position
+        - legal_actions_f: generate NESW candidates, validate each
 
     Args:
         inner_mdp: (init, step) tuple from create_mdp
-        decode_action(action, state, config) -> native_action: Translate action format
-        legal_actions(state, action_mask, config): Compute legal actions for external format
+        decode_action_f(action, state, config) -> native_action: Translate action format
+        legal_actions_f(state, action_mask, config): Compute legal actions for external format
         action_mask_allocator(config) -> action_mask: Optional allocator for wrapper's
             action mask. If None, reuses inner MDP's action mask (requires same size).
 
@@ -336,7 +336,7 @@ def wrap_action_space(
 
     def init(config):
         """Initialize MDP and compute initial legal actions."""
-        state, config, obs_buf, inner_action_mask, reward_buf, done_buf, info_buf = inner_init(config)
+        state, config, obs, inner_action_mask, reward, done, info = inner_init(config)
 
         # Use wrapper's action mask if provided, otherwise reuse inner
         if action_mask_allocator is not None:
@@ -344,19 +344,19 @@ def wrap_action_space(
         else:
             action_mask = inner_action_mask
 
-        legal_actions(state, action_mask, config)
-        return state, config, obs_buf, action_mask, reward_buf, done_buf, info_buf
+        legal_actions_f(state, action_mask, config)
+        return state, config, obs, action_mask, reward, done, info
 
-    def step(state, action, config, obs_buf, action_mask, reward_buf, done_buf, info_buf):
+    def step(state, action, config, obs, action_mask, reward, done, info):
         """Execute step: decode action, call inner step, compute legal actions."""
         # 1. Decode external action to native format
-        native_action = decode_action(action, state, config)
+        native_action = decode_action_f(action, state, config)
 
         # 2. Call inner step with native action
-        inner_step(state, native_action, config, obs_buf, action_mask, reward_buf, done_buf, info_buf)
+        inner_step(state, native_action, config, obs, action_mask, reward, done, info)
 
         # 3. Recompute legal actions for the wrapped action space
-        legal_actions(state, action_mask, config)
+        legal_actions_f(state, action_mask, config)
 
         return state
 
@@ -386,24 +386,24 @@ def _check_signature(func, expected_params: list[str], func_name: str) -> str | 
     return None
 
 
-# Expected signatures for core MDP functions
+# Expected signatures for core MDP functions (postfixed with _f)
 CORE_MDP_SIGNATURES = {
-    'transition': ['state', 'action', 'config'],
-    'reward': ['state', 'reward_buf', 'config'],
-    'termination': ['state', 'done_buf', 'config'],
-    'reset': ['reset_flags', 'state', 'config'],
-    'obs': ['state', 'obs_buf', 'config'],
-    'legal_actions': ['state', 'action_mask', 'config'],
+    'transition_f': ['state', 'action', 'config'],
+    'reward_f': ['state', 'reward', 'config'],
+    'termination_f': ['state', 'done', 'config'],
+    'reset_f': ['reset_flags', 'state', 'config'],
+    'obs_f': ['state', 'obs', 'config'],
+    'legal_actions_f': ['state', 'action_mask', 'config'],
 }
 
 # Expected signatures for action space wrapper functions (optional)
 ACTION_WRAPPER_SIGNATURES = {
-    'decode_action': ['action', 'state', 'config'],
+    'decode_action_f': ['action', 'state', 'config'],
 }
 
 # Optional function signatures
 OPTIONAL_SIGNATURES = {
-    'info_capture': ['done_buf', 'state', 'info', 'config'],
+    'info_capture_f': ['done', 'state', 'info', 'config'],
 }
 
 
@@ -445,18 +445,18 @@ def validate_module_interface(module: ModuleType):
                 errors.append(sig_error)
 
     # Optional: action wrapper functions - check signature if present
-    has_decode_action = hasattr(module, 'decode_action')
+    has_decode_action = hasattr(module, 'decode_action_f')
     if has_decode_action:
-        func = getattr(module, 'decode_action')
-        sig_error = _check_signature(func, ACTION_WRAPPER_SIGNATURES['decode_action'], 'decode_action')
+        func = getattr(module, 'decode_action_f')
+        sig_error = _check_signature(func, ACTION_WRAPPER_SIGNATURES['decode_action_f'], 'decode_action_f')
         if sig_error:
             errors.append(sig_error)
 
     # Optional functions - check signature if present
-    has_info_capture = hasattr(module, 'info_capture')
+    has_info_capture = hasattr(module, 'info_capture_f')
     if has_info_capture:
-        func = getattr(module, 'info_capture')
-        sig_error = _check_signature(func, OPTIONAL_SIGNATURES['info_capture'], 'info_capture')
+        func = getattr(module, 'info_capture_f')
+        sig_error = _check_signature(func, OPTIONAL_SIGNATURES['info_capture_f'], 'info_capture_f')
         if sig_error:
             errors.append(sig_error)
 
@@ -471,7 +471,7 @@ def validate_module_interface(module: ModuleType):
     }
 
 
-def create_mdp_from_module(module: ModuleType, obs=None, legal_actions=None):
+def create_mdp_from_module(module: ModuleType, obs_f=None, legal_actions_f=None):
     """Create an MDP from a module using naming conventions.
 
     Required module structs (with .allocate(config) method):
@@ -480,22 +480,22 @@ def create_mdp_from_module(module: ModuleType, obs=None, legal_actions=None):
         - ActionMask
         - Info
 
-    Required module functions:
-        - transition(state, action, config)
-        - reward(state, reward_buf, config)
-        - termination(state, done_buf, config)
-        - reset(reset_flags, state, config)
-        - obs(state, obs_buf, config)
-        - legal_actions(state, action_mask, config)
+    Required module functions (postfixed with _f, data params named directly):
+        - transition_f(state, action, config)
+        - reward_f(state, reward, config)
+        - termination_f(state, done, config)
+        - reset_f(reset_flags, state, config)
+        - obs_f(state, obs, config)
+        - legal_actions_f(state, action_mask, config)
 
     Optional module functions:
-        - info_capture(done_buf, state, info, config)
-        - decode_action(action, state, config) - for wrap_action_space
+        - info_capture_f(done, state, info, config)
+        - decode_action_f(action, state, config) - for wrap_action_space
 
     Args:
         module: Module containing MDP components
-        obs: Override observation function (default: module.obs)
-        legal_actions: Override legal actions function (default: module.legal_actions)
+        obs_f: Override observation function (default: module.obs_f)
+        legal_actions_f: Override legal actions function (default: module.legal_actions_f)
 
     Automatically adds .clone() method to State and Obs if not present.
 
@@ -524,29 +524,29 @@ def create_mdp_from_module(module: ModuleType, obs=None, legal_actions=None):
     action_mask_allocator = get_allocator('ActionMask')
     info_allocator = get_allocator('Info')
 
-    # Get required functions
-    funcs = {name: getattr(module, name) for name in
-             ['transition', 'reward', 'termination', 'reset', 'obs', 'legal_actions']}
+    # Get required functions (all postfixed with _f)
+    func_names = ['transition_f', 'reward_f', 'termination_f', 'reset_f', 'obs_f', 'legal_actions_f']
+    funcs = {name: getattr(module, name) for name in func_names}
 
     # Apply overrides
-    if obs is not None:
-        funcs['obs'] = obs
-    if legal_actions is not None:
-        funcs['legal_actions'] = legal_actions
+    if obs_f is not None:
+        funcs['obs_f'] = obs_f
+    if legal_actions_f is not None:
+        funcs['legal_actions_f'] = legal_actions_f
 
-    # Optional info_capture
-    info_capture = getattr(module, 'info_capture', None)
+    # Optional info_capture_f
+    info_capture_func = getattr(module, 'info_capture_f', None)
 
     return create_mdp(
         state_allocator=state_allocator,
         obs_allocator=obs_allocator,
         action_mask_allocator=action_mask_allocator,
         info_allocator=info_allocator,
-        transition=funcs['transition'],
-        reward=funcs['reward'],
-        termination=funcs['termination'],
-        reset=funcs['reset'],
-        obs=funcs['obs'],
-        legal_actions=funcs['legal_actions'],
-        info_capture=info_capture,
+        transition_f=funcs['transition_f'],
+        reward_f=funcs['reward_f'],
+        termination_f=funcs['termination_f'],
+        reset_f=funcs['reset_f'],
+        obs_f=funcs['obs_f'],
+        legal_actions_f=funcs['legal_actions_f'],
+        info_capture_f=info_capture_func,
     )
