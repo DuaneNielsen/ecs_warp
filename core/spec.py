@@ -3,7 +3,8 @@
 Gymnasium-compatible specs inferred at runtime from Warp allocators.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Callable, Any
 import math
 
 
@@ -129,3 +130,73 @@ def multi_action_spec(*dims: int) -> ActionSpec:
     Example: multi_action_spec(4, 8, 8) for direction + grid target
     """
     return ActionSpec(nvec=dims)
+
+
+# --- Observation Type Bundle ---
+
+@dataclass
+class ObsType:
+    """Bundle observation type with its functions and renderers.
+
+    Couples the observation struct, allocator, obs_f, and renderers together
+    so they travel as a unit when swapping observation representations.
+
+    Attributes:
+        name: Short identifier ("flat", "image", "coords")
+        struct: The wp.struct class (FlatObs, ImageObs, etc.)
+        allocate: (config) -> obs instance
+        obs_f: (state, obs, config) -> fills obs from state
+        spec: ObservationSpec with shape, dtype, bounds
+        renderers: Dict of format -> render function
+                   e.g., {"ascii": fn(obs, config) -> str,
+                          "rgb": fn(obs, buffer, config)}
+    """
+    name: str
+    struct: type
+    allocate: Callable
+    obs_f: Callable
+    spec: ObservationSpec
+    renderers: dict[str, Callable] = field(default_factory=dict)
+
+    def render(self, format: str, obs, config, *args):
+        """Render observation in specified format."""
+        if format not in self.renderers:
+            available = list(self.renderers.keys()) or ["none"]
+            raise ValueError(f"No '{format}' renderer for {self.name}. Available: {available}")
+        return self.renderers[format](obs, config, *args)
+
+    def has_renderer(self, format: str) -> bool:
+        """Check if format is supported."""
+        return format in self.renderers
+
+
+def obs_type(
+    name: str,
+    struct: type,
+    obs_f: Callable,
+    config: Any,
+    renderers: dict[str, Callable] = None,
+    low: float = 0.0,
+    high: float = 1.0,
+) -> ObsType:
+    """Create ObsType with spec inferred from struct.allocate.
+
+    Args:
+        name: Short identifier
+        struct: wp.struct class with .allocate(config) method
+        obs_f: Observation function (state, obs, config)
+        config: Config for inferring spec
+        renderers: Optional dict of format -> render function
+        low/high: Bounds for ObservationSpec
+
+    Returns:
+        ObsType with all components bundled
+    """
+    return ObsType(
+        name=name,
+        struct=struct,
+        allocate=struct.allocate,
+        obs_f=obs_f,
+        spec=infer_obs_spec(struct.allocate, config, low=low, high=high),
+        renderers=renderers or {},
+    )

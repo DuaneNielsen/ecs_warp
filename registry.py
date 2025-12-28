@@ -18,9 +18,9 @@ Usage:
 """
 
 from typing import Callable, Any, Optional
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
-from core.spec import ObservationSpec, ActionSpec, infer_obs_spec, action_spec
+from core.spec import ObsType, ActionSpec, obs_type, action_spec
 
 
 # =============================================================================
@@ -32,6 +32,12 @@ class MDPSpec:
     """Complete MDP specification returned by registry.
 
     Contains everything needed to run or wrap an MDP.
+
+    Rendering:
+        - state_renderers: Dict of format -> fn(state, config, *args)
+          For rendering ground-truth state (env-level)
+        - obs_type.renderers: Dict of format -> fn(obs, config, *args)
+          For rendering observations (obs-type-level)
     """
     # MDP functions (from create_mdp_from_module)
     init: Callable
@@ -39,24 +45,27 @@ class MDPSpec:
 
     # Configuration
     config: Any
-    module: Any  # Original module (for Obs, Info struct access)
+    module: Any  # Original module (for State, Info, Config struct access)
 
     # Environment specs
     num_envs: int
-    observation_spec: ObservationSpec
+    obs_type: ObsType
     action_spec: ActionSpec
     max_steps: Optional[int] = None
 
-    # Backward compatibility properties
-    @property
-    def obs_dim(self) -> int:
-        """Observation dimension (flattened size)."""
-        return self.observation_spec.size
+    # State renderers (env-level): format -> fn(state, config, *args)
+    state_renderers: dict[str, Callable] = field(default_factory=dict)
 
-    @property
-    def num_actions(self) -> int:
-        """Total number of discrete actions."""
-        return self.action_spec.n
+    def render_state(self, format: str, state, *args):
+        """Render ground-truth state in specified format."""
+        if format not in self.state_renderers:
+            available = list(self.state_renderers.keys()) or ["none"]
+            raise ValueError(f"No '{format}' state renderer. Available: {available}")
+        return self.state_renderers[format](state, self.config, *args)
+
+    def render_obs(self, format: str, obs, *args):
+        """Render observation in specified format (delegates to obs_type)."""
+        return self.obs_type.render(format, obs, self.config, *args)
 
 
 # =============================================================================
@@ -139,11 +148,21 @@ def _make_gridworld(
     for i in range(num_envs):
         gridworld_levels.apply_level(config, i, level)
 
-    # Create MDP functions
-    init_fn, step_fn = create_mdp_from_module(gridworld)
+    # Create obs type bundle (flat one-hot encoding)
+    ot = obs_type(
+        name="flat",
+        struct=gridworld.FlatObs,
+        obs_f=gridworld.obs_flat_f,
+        config=config,
+        renderers={},  # TODO: add obs renderers
+    )
 
-    # Infer observation spec from allocator
-    observation_spec = infer_obs_spec(gridworld.FlatObs.allocate, config)
+    # Create MDP functions with obs from obs_type
+    init_fn, step_fn = create_mdp_from_module(
+        gridworld,
+        obs_f=ot.obs_f,
+        obs_allocator=ot.allocate,
+    )
 
     return MDPSpec(
         init=init_fn,
@@ -151,9 +170,13 @@ def _make_gridworld(
         config=config,
         module=gridworld,
         num_envs=num_envs,
-        observation_spec=observation_spec,
+        obs_type=ot,
         action_spec=action_spec(4),  # NESW
         max_steps=max_steps,
+        state_renderers={
+            "ascii": gridworld.render,
+            "ascii_tiled": gridworld.render_tiled,
+        },
     )
 
 

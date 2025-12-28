@@ -471,7 +471,12 @@ def validate_module_interface(module: ModuleType):
     }
 
 
-def create_mdp_from_module(module: ModuleType, obs_f=None, legal_actions_f=None):
+def create_mdp_from_module(
+    module: ModuleType,
+    obs_f=None,
+    obs_allocator=None,
+    legal_actions_f=None,
+):
     """Create an MDP from a module using naming conventions.
 
     Required module structs (with .allocate(config) method):
@@ -495,6 +500,7 @@ def create_mdp_from_module(module: ModuleType, obs_f=None, legal_actions_f=None)
     Args:
         module: Module containing MDP components
         obs_f: Override observation function (default: module.obs_f)
+        obs_allocator: Override obs allocator (default: module.Obs.allocate)
         legal_actions_f: Override legal actions function (default: module.legal_actions_f)
 
     Automatically adds .clone() method to State and Obs if not present.
@@ -520,7 +526,7 @@ def create_mdp_from_module(module: ModuleType, obs_f=None, legal_actions_f=None)
         return struct.allocate
 
     state_allocator = get_allocator('State')
-    obs_allocator = get_allocator('Obs')
+    _obs_allocator = obs_allocator if obs_allocator is not None else get_allocator('Obs')
     action_mask_allocator = get_allocator('ActionMask')
     info_allocator = get_allocator('Info')
 
@@ -539,7 +545,7 @@ def create_mdp_from_module(module: ModuleType, obs_f=None, legal_actions_f=None)
 
     return create_mdp(
         state_allocator=state_allocator,
-        obs_allocator=obs_allocator,
+        obs_allocator=_obs_allocator,
         action_mask_allocator=action_mask_allocator,
         info_allocator=info_allocator,
         transition_f=funcs['transition_f'],
