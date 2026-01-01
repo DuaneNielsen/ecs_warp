@@ -1,5 +1,6 @@
 """ASCII rendering functions for gridworld environment."""
 
+from typing import Optional
 from envs.gridworld import State, Config, TERRAIN_WALL, TERRAIN_LAVA
 
 
@@ -94,3 +95,53 @@ def render_tiled(state: State, config: Config, rows: int = 2, cols: int = 4) -> 
 def print_grid(state: State, config: Config, world_idx: int = 0):
     """Print ASCII visualization of the grid. See render() for details."""
     print(render(state, config, world_idx))
+
+
+class ASCIIRenderer:
+    """Stateful ASCII renderer for gridworld.
+
+    Conforms to the renderer interface: render(state) -> str
+
+    Args:
+        config: Gridworld config
+        world_idx: Which world to render (default 0, or None for tiled)
+        tiled: If True, render all worlds in tiled layout
+        rows: Rows for tiled layout (default 2)
+        cols: Cols for tiled layout (default 4)
+    """
+
+    def __init__(
+        self,
+        config: Config,
+        world_idx: Optional[int] = 0,
+        tiled: bool = False,
+        rows: int = 2,
+        cols: int = 4,
+    ):
+        self.config = config
+        self.world_idx = world_idx
+        self.tiled = tiled
+        self.rows = rows
+        self.cols = cols
+
+    def render(self, state: State) -> str:
+        """Render state to ASCII string.
+
+        Args:
+            state: Current gridworld state
+
+        Returns:
+            ASCII string representation
+        """
+        if self.tiled:
+            return render_tiled(state, self.config, self.rows, self.cols)
+        else:
+            return render(state, self.config, self.world_idx or 0)
+
+    def is_running(self) -> bool:
+        """ASCII renderer is always 'running' (no window to close)."""
+        return True
+
+    def close(self):
+        """No-op for ASCII renderer."""
+        pass

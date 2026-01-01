@@ -16,7 +16,10 @@ try:
 except ImportError:
     HAS_PYGLET = False
 
-from envs.gridworld import Layer, Positions, Config
+from envs.gridworld import (
+    Layer, Positions, Config, State,
+    TERRAIN_EMPTY, TERRAIN_WALL, TERRAIN_LAVA,
+)
 
 
 @dataclass
@@ -29,6 +32,16 @@ class TileAsset:
     color: tuple[int, int, int, int]
 
     # Future: sprite_id, texture_coords for sprite-based rendering
+
+
+# Default assets for gridworld terrain types
+DEFAULT_TERRAIN_ASSETS = {
+    TERRAIN_EMPTY: TileAsset((40, 40, 40, 255)),
+    TERRAIN_WALL: TileAsset((100, 100, 100, 255)),
+    TERRAIN_LAVA: TileAsset((200, 50, 30, 255)),
+}
+DEFAULT_AGENT_ASSET = TileAsset((50, 150, 250, 255))  # blue
+DEFAULT_GOAL_ASSET = TileAsset((50, 200, 50, 255))    # green
 
 
 # =============================================================================
@@ -164,9 +177,7 @@ class GridRenderer:
     kernels, then displays via pyglet/OpenGL.
 
     Args:
-        grid_width: Width of each grid world in cells
-        grid_height: Height of each grid world in cells
-        num_worlds: Number of worlds to render
+        config: Gridworld Config (provides grid_width, grid_height, num_worlds)
         tile_size: Pixels per cell (default 8)
         grid_cols: Worlds per row in tiled layout (default: auto)
         border_width: Pixels between worlds (default 2)
@@ -174,32 +185,23 @@ class GridRenderer:
         title: Window title
 
     Example:
-        renderer = GridRenderer(
-            grid_width=64, grid_height=64, num_worlds=16,
-            tile_size=8, grid_cols=4, border_width=2,
-        )
+        renderer = GridRenderer(config, tile_size=8, grid_cols=4)
 
-        # Define assets
-        terrain_assets = {
-            0: TileAsset((40, 40, 40, 255)),    # empty
-            1: TileAsset((100, 100, 100, 255)), # wall
-            2: TileAsset((200, 50, 30, 255)),   # lava
-        }
-        agent_asset = TileAsset((50, 150, 250, 255))
+        # Render loop (uses default assets)
+        while renderer.is_running():
+            renderer.render(state)
 
-        # Render loop
+        # Or with custom assets:
         while renderer.is_running():
             renderer.clear()
-            renderer.draw_layer(state.terrain, config, terrain_assets)
-            renderer.draw_positions(state.pos, config, agent_asset)
+            renderer.draw_layer(state.terrain, renderer.config, terrain_assets)
+            renderer.draw_positions(state.pos, renderer.config, agent_asset)
             renderer.present()
     """
 
     def __init__(
         self,
-        grid_width: int,
-        grid_height: int,
-        num_worlds: int,
+        config: Config,
         tile_size: int = 8,
         grid_cols: Optional[int] = None,
         border_width: int = 2,
@@ -209,22 +211,23 @@ class GridRenderer:
         if not HAS_PYGLET:
             raise ImportError("pyglet is required for GridRenderer")
 
-        self.grid_width = grid_width
-        self.grid_height = grid_height
-        self.num_worlds = num_worlds
+        self.config = config
+        self.grid_width = config.grid_width
+        self.grid_height = config.grid_height
+        self.num_worlds = config.num_worlds
         self.tile_size = tile_size
         self.border_width = border_width
         self.background = background
 
         # Calculate grid layout
         if grid_cols is None:
-            grid_cols = int(np.ceil(np.sqrt(num_worlds)))
+            grid_cols = int(np.ceil(np.sqrt(self.num_worlds)))
         self.grid_cols = grid_cols
-        self.grid_rows = int(np.ceil(num_worlds / grid_cols))
+        self.grid_rows = int(np.ceil(self.num_worlds / grid_cols))
 
         # Calculate pixel dimensions
-        self.world_pixel_width = grid_width * tile_size
-        self.world_pixel_height = grid_height * tile_size
+        self.world_pixel_width = self.grid_width * tile_size
+        self.world_pixel_height = self.grid_height * tile_size
 
         # Total image size (including borders between worlds, not on edges)
         self.total_width = (
@@ -394,6 +397,36 @@ class GridRenderer:
         self.window.clear()
         image_data.blit(0, 0)
         self.window.flip()
+
+    def render(
+        self,
+        state: State,
+        terrain_assets: Optional[dict[int, TileAsset]] = None,
+        agent_asset: Optional[TileAsset] = None,
+        goal_asset: Optional[TileAsset] = None,
+    ):
+        """Render a complete frame with terrain, goals, and agents.
+
+        Convenience method that calls clear, draw_layer, draw_positions, present.
+
+        Args:
+            state: Current gridworld state
+            terrain_assets: Optional custom terrain assets (default: DEFAULT_TERRAIN_ASSETS)
+            agent_asset: Optional custom agent asset (default: DEFAULT_AGENT_ASSET)
+            goal_asset: Optional custom goal asset (default: DEFAULT_GOAL_ASSET)
+        """
+        if terrain_assets is None:
+            terrain_assets = DEFAULT_TERRAIN_ASSETS
+        if agent_asset is None:
+            agent_asset = DEFAULT_AGENT_ASSET
+        if goal_asset is None:
+            goal_asset = DEFAULT_GOAL_ASSET
+
+        self.clear()
+        self.draw_layer(state.terrain, self.config, terrain_assets)
+        self.draw_positions(state.goals, self.config, goal_asset)
+        self.draw_positions(state.pos, self.config, agent_asset)
+        self.present()
 
     def close(self):
         """Close the renderer window."""

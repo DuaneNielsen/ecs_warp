@@ -40,10 +40,9 @@ class MDPSpec:
     Contains everything needed to run or wrap an MDP.
 
     Rendering:
-        - state_renderers: Dict of format -> fn(state, config, *args)
-          For rendering ground-truth state (env-level)
-        - obs_type.renderers: Dict of format -> fn(obs, config, *args)
-          For rendering observations (obs-type-level)
+        - renderer_factories: Dict of format -> fn(config, **kwargs) -> Renderer
+          Factory functions that create stateful renderer objects
+        - Renderers implement render(state, config) method
     """
     # MDP functions (from create_mdp_from_module)
     init: Callable
@@ -62,15 +61,23 @@ class MDPSpec:
     # Available obs types (for querying)
     available_obs_types: list[str] = field(default_factory=list)
 
-    # State renderers (env-level): format -> fn(state, config, *args)
-    state_renderers: dict[str, Callable] = field(default_factory=dict)
+    # Renderer classes: format -> Renderer class (must accept config as first arg)
+    renderer_classes: dict[str, type] = field(default_factory=dict)
 
-    def render_state(self, format: str, state, *args):
-        """Render ground-truth state in specified format."""
-        if format not in self.state_renderers:
-            available = list(self.state_renderers.keys()) or ["none"]
-            raise ValueError(f"No '{format}' state renderer. Available: {available}")
-        return self.state_renderers[format](state, self.config, *args)
+    def create_renderer(self, format: str, **kwargs):
+        """Create a renderer for the specified format.
+
+        Args:
+            format: Renderer format (e.g., 'ascii', 'gpu')
+            **kwargs: Additional arguments passed to renderer constructor
+
+        Returns:
+            Renderer object with render(state, config) method
+        """
+        if format not in self.renderer_classes:
+            available = list(self.renderer_classes.keys()) or ["none"]
+            raise ValueError(f"No '{format}' renderer. Available: {available}")
+        return self.renderer_classes[format](self.config, **kwargs)
 
     def render_obs(self, format: str, obs, *args):
         """Render observation in specified format (delegates to obs_type)."""
@@ -214,7 +221,7 @@ def _make_gridworld(
     Returns:
         MDPSpec with NESW action interface (4 actions: up/down/left/right)
     """
-    from envs import gridworld, gridworld_levels, gridworld_render
+    from envs import gridworld, gridworld_levels, gridworld_render, gridworld_gpu_render
     from core.mdp_core import create_mdp_from_module, wrap_action_space
 
     # Allocate and configure
@@ -259,9 +266,9 @@ def _make_gridworld(
         action_spec=action_spec(4),  # NESW: 0=up, 1=down, 2=left, 3=right
         max_steps=max_steps,
         available_obs_types=available_obs_types,
-        state_renderers={
-            "ascii": gridworld_render.render,
-            "ascii_tiled": gridworld_render.render_tiled,
+        renderer_classes={
+            "ascii": gridworld_render.ASCIIRenderer,
+            "gpu": gridworld_gpu_render.GridRenderer,
         },
     )
 
