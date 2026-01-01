@@ -495,24 +495,39 @@ def terminated_system(state: State, config: Config, terminated: wp.array(dtype=w
 
 
 @wp.kernel
-def reset_scalars_system(
+def reset_pos_system(
     reset_flags: wp.array(dtype=wp.int32),
     state: State,
     config: Config,
 ):
-    """System: Reset scalar values for flagged worlds."""
+    """System: Reset agent positions from spawn points."""
     i = wp.tid()
     if reset_flags[i] != 0:
-        # Reset position to spawn
         state.pos.x[i, 0] = config.spawn.x[i, 0]
         state.pos.y[i, 0] = config.spawn.y[i, 0]
+        state.pos.count[i] = 1  # always 1 agent per world
+
+
+@wp.kernel
+def reset_episode_system(
+    reset_flags: wp.array(dtype=wp.int32),
+    state: State,
+):
+    """System: Reset episode state."""
+    i = wp.tid()
+    if reset_flags[i] != 0:
         state.episode.length[i] = 0
 
-        # Copy spawn from config
-        state.spawn.x[i, 0] = config.spawn.x[i, 0]
-        state.spawn.y[i, 0] = config.spawn.y[i, 0]
 
-        # Copy goal count
+@wp.kernel
+def reset_goals_count_system(
+    reset_flags: wp.array(dtype=wp.int32),
+    state: State,
+    config: Config,
+):
+    """System: Copy goal count from config to state."""
+    i = wp.tid()
+    if reset_flags[i] != 0:
         state.goals.count[i] = config.goals.count[i]
 
 
@@ -745,8 +760,14 @@ def reset_f(reset_flags, state, config):
     n = config.num_worlds
     grid_size = config.grid_width * config.grid_height
 
-    # Scalar resets (pos, episode, spawn, goal count)
-    wp.launch(reset_scalars_system, dim=n, inputs=[reset_flags, state, config])
+    # Reset agent positions to spawn points
+    wp.launch(reset_pos_system, dim=n, inputs=[reset_flags, state, config])
+
+    # Reset episode tracking
+    wp.launch(reset_episode_system, dim=n, inputs=[reset_flags, state])
+
+    # Copy goal count from config
+    wp.launch(reset_goals_count_system, dim=n, inputs=[reset_flags, state, config])
 
     # Terrain copy - 2D kernel (one thread per cell)
     wp.launch(reset_terrain_2d, dim=(n, grid_size),

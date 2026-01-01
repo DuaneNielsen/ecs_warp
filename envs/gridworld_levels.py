@@ -183,4 +183,45 @@ register_level("delayed_goal", [
     [W, W, W, W, W, W, W, W, W, W, W],
 ], goals=[(10, 1)], spawn=(5, 1))
 
+# T-maze: lava left, goal right
+# Agent spawns at bottom of stem, must choose left (death) or right (goal)
+register_level("t_maze", [
+    [L, _, _, _, _, _, _],  # top bar: lava left, goal at (6,4)
+    [W, W, _, _, _, W, W],  # stem with walls
+    [W, W, _, _, _, W, W],
+    [W, W, _, _, _, W, W],
+    [W, W, _, _, _, W, W],
+], goals=[(6, 4)], spawn=(3, 0))
+
 # fmt: on
+
+
+# =============================================================================
+# Procedural Large Levels (for benchmarking)
+# =============================================================================
+
+def make_empty_level(width: int, height: int) -> dict:
+    """Generate an empty level of arbitrary size.
+
+    Spawn at (1, 1), goal at (width-2, height-2).
+    """
+    terrain = [[_ for _ in range(width)] for _ in range(height)]
+    return {
+        "terrain": terrain,
+        "goals": [(width - 2, height - 2)],
+        "spawn": (1, 1),
+    }
+
+
+def register_procedural_level(name: str, width: int, height: int):
+    """Register a procedurally generated empty level."""
+    level = make_empty_level(width, height)
+    LEVELS[name] = level
+
+
+# Register benchmark levels (empty grids of various sizes)
+register_procedural_level("empty_32x32", 32, 32)
+register_procedural_level("empty_64x64", 64, 64)
+register_procedural_level("empty_128x128", 128, 128)
+register_procedural_level("empty_256x256", 256, 256)
+register_procedural_level("empty_512x512", 512, 512)
