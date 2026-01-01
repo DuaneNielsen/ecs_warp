@@ -19,6 +19,7 @@ Two interfaces:
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import warp as wp
 from warp.jax_experimental import jax_callable
 from typing import Any, Tuple, Optional, Callable
@@ -27,6 +28,383 @@ from dataclasses import dataclass
 from core.mdp_core import create_mdp_from_module
 from core.mdp_wrappers import wrap_step_with_logging
 from registry import MDPSpec
+
+
+# =============================================================================
+# Warp struct <-> JAX pytree conversion
+# =============================================================================
+
+def warp_struct_to_pytree(struct):
+    """Recursively convert a Warp struct to a JAX pytree (nested dict of arrays).
+
+    Uses DLPack for zero-copy GPU transfer where possible.
+
+    Args:
+        struct: A Warp struct instance
+
+    Returns:
+        A nested dict where leaf values are JAX arrays
+    """
+    result = {}
+
+    if hasattr(struct, '_cls') and hasattr(struct._cls, 'vars'):
+        for name, var in struct._cls.vars.items():
+            value = getattr(struct, name)
+
+            if value is None:
+                result[name] = None
+            elif isinstance(value, wp.array):
+                # Zero-copy via DLPack (Warp -> JAX)
+                # Note: contiguous() ensures DLPack works with strided views
+                result[name] = jax.dlpack.from_dlpack(value.contiguous())
+            elif hasattr(value, '_cls'):
+                # Nested struct - recurse
+                result[name] = warp_struct_to_pytree(value)
+            else:
+                # Scalar or other type
+                try:
+                    result[name] = jnp.array(value)
+                except:
+                    result[name] = value
+
+    return result
+
+
+def pytree_to_numpy(pytree):
+    """Convert JAX pytree to numpy pytree (for CPU storage)."""
+    def convert(x):
+        if isinstance(x, jnp.ndarray):
+            return np.array(x)
+        elif isinstance(x, dict):
+            return {k: convert(v) for k, v in x.items()}
+        elif isinstance(x, (list, tuple)):
+            return type(x)(convert(v) for v in x)
+        else:
+            return x
+    return convert(pytree)
+
+
+def pytree_to_warp_struct(pytree, struct):
+    """Copy values from pytree back into a Warp struct (in-place).
+
+    Uses DLPack for zero-copy GPU transfer where possible.
+
+    Args:
+        pytree: Nested dict of JAX arrays
+        struct: Target Warp struct to copy into
+
+    Returns:
+        The same struct (modified in place)
+    """
+    if hasattr(struct, '_cls') and hasattr(struct._cls, 'vars'):
+        for name, var in struct._cls.vars.items():
+            if name not in pytree:
+                continue
+
+            value = pytree[name]
+            target = getattr(struct, name)
+
+            if value is None:
+                continue
+            elif isinstance(target, wp.array):
+                # Zero-copy via DLPack (JAX -> Warp)
+                src = wp.from_dlpack(value)
+                wp.copy(target, src)
+            elif hasattr(target, '_cls'):
+                # Nested struct - recurse
+                pytree_to_warp_struct(value, target)
+
+    return struct
+
+
+# =============================================================================
+# Generic struct leaf extraction and dynamic jax_callable builder
+# =============================================================================
+
+def get_struct_leaves(struct, prefix="", path_prefix=""):
+    """Recursively get all array leaves from a Warp struct in sorted order.
+
+    This is used to build jax_callable functions dynamically for any struct.
+    Returns leaves in sorted key order to match JAX pytree traversal.
+
+    Args:
+        struct: Warp struct instance
+        prefix: Current prefix for flattened param names (uses __ separator)
+        path_prefix: Current accessor path (uses . separator for struct access)
+
+    Returns:
+        List of (flat_name, accessor_path, wp_array, dtype, ndim) tuples where:
+            flat_name: Name for JAX params (e.g., "agents__pos__x")
+            accessor_path: Python accessor path (e.g., "agents.pos.x")
+            wp_array: The Warp array instance
+            dtype: Warp dtype (e.g., wp.float32)
+            ndim: Number of dimensions (1 for array, 2 for array2d, etc.)
+
+    Note:
+        Uses double underscore (__) for nesting to avoid collisions with
+        field names containing single underscores (e.g., pos_x).
+    """
+    leaves = []
+    if hasattr(struct, '_cls') and hasattr(struct._cls, 'vars'):
+        for name in sorted(struct._cls.vars.keys()):
+            value = getattr(struct, name)
+            # Use __ for nesting to avoid collision with field names like pos_x
+            flat_name = f"{prefix}__{name}" if prefix else name
+            accessor = f"{path_prefix}.{name}" if path_prefix else name
+            if isinstance(value, wp.array):
+                leaves.append((flat_name, accessor, value, value.dtype, len(value.shape)))
+            elif hasattr(value, '_cls'):
+                leaves.extend(get_struct_leaves(value, flat_name, accessor))
+    return leaves
+
+
+def build_stateless_jax_step(struct, step_kernel, launch_dim, extra_inputs=None):
+    """Build a jax_callable that passes state arrays through inputs/outputs.
+
+    This enables truly stateless operation where state flows as JAX pytrees
+    through jax.lax.scan (no tracer issues since arrays are passed through
+    jax_callable inputs/outputs, not converted via DLPack during tracing).
+
+    Args:
+        struct: Warp struct instance (for shape/dtype info)
+        step_kernel: Warp kernel that takes the struct as its first input
+        launch_dim: Dimension for wp.launch (typically num_envs)
+        extra_inputs: Optional list of (name, wp_array) for additional kernel inputs
+
+    Returns:
+        (jax_step, output_dims, leaves) tuple where:
+            jax_step: jax_callable function taking flattened state arrays
+            output_dims: Dict mapping output param names to shapes
+            leaves: List of leaf info from get_struct_leaves
+    """
+    leaves = get_struct_leaves(struct)
+    num_leaves = len(leaves)
+
+    # Build function parameters
+    input_params = []
+    output_params = []
+    copy_in = []
+    copy_out = []
+
+    for name, accessor, arr, dtype, ndim in leaves:
+        # Type annotation for Warp
+        if ndim == 1:
+            arr_type = f"wp.array(dtype=wp.{dtype.__name__})"
+        elif ndim == 2:
+            arr_type = f"wp.array2d(dtype=wp.{dtype.__name__})"
+        else:
+            arr_type = f"wp.array{ndim}d(dtype=wp.{dtype.__name__})"
+
+        input_params.append(f"    {name}_in: {arr_type},")
+        output_params.append(f"    {name}_out: {arr_type},")
+
+        # Use accessor path for struct access
+        copy_in.append(f"    wp.copy(struct.{accessor}, {name}_in)")
+        copy_out.append(f"    wp.copy({name}_out, struct.{accessor})")
+
+    # Generate function code
+    func_code = f'''
+def step_func(
+{chr(10).join(input_params)}
+{chr(10).join(output_params)}
+):
+{chr(10).join(copy_in)}
+    wp.launch(step_kernel, dim=launch_dim, inputs=[struct])
+{chr(10).join(copy_out)}
+'''
+
+    # Compile with struct and kernel in scope
+    local_vars = {
+        'wp': wp,
+        'struct': struct,
+        'step_kernel': step_kernel,
+        'launch_dim': launch_dim
+    }
+    exec(func_code, local_vars)
+    step_func = local_vars['step_func']
+
+    # Create jax_callable
+    jax_step = jax_callable(step_func, num_outputs=num_leaves)
+
+    # Output dimensions
+    output_dims = {f"{name}_out": arr.shape for name, _, arr, _, _ in leaves}
+
+    return jax_step, output_dims, leaves
+
+
+def make_pytree_step_wrapper(jax_step_raw, output_dims):
+    """Create a pytree-in/pytree-out wrapper for a jax_callable.
+
+    This takes a jax_callable that expects flattened arrays and returns
+    a function that accepts/returns nested pytrees (dicts).
+
+    The wrapper:
+    1. Flattens the input pytree to arrays (sorted key order)
+    2. Calls jax_callable with flattened inputs
+    3. Unflattens outputs back to pytree structure
+
+    Args:
+        jax_step_raw: jax_callable from build_stateless_jax_step
+        output_dims: Output dimensions dict from build_stateless_jax_step
+
+    Returns:
+        Function: (state_pytree) -> new_state_pytree
+    """
+    def jax_step(state_pytree):
+        leaves, treedef = jax.tree_util.tree_flatten(state_pytree)
+        new_leaves = jax_step_raw(*leaves, output_dims=output_dims)
+        return jax.tree_util.tree_unflatten(treedef, new_leaves)
+    return jax_step
+
+
+def build_scannable_mdp_step(
+    state,
+    step_fn,
+    config,
+    obs_buf,
+    action_mask_buf,
+    reward_buf,
+    done_buf,
+    info_buf,
+    num_envs: int,
+    obs_dim: int,
+):
+    """Build a jax_callable for MDP step that's compatible with jax.lax.scan.
+
+    This creates a truly stateless step function where ALL state arrays flow
+    through jax_callable inputs/outputs, enabling use with jax.lax.scan.
+
+    Args:
+        state: Warp State struct instance
+        step_fn: MDP step function
+        config: Warp Config struct
+        obs_buf: Observation buffer
+        action_mask_buf: Action mask buffer
+        reward_buf: Reward buffer
+        done_buf: Done buffer
+        info_buf: Info buffer
+        num_envs: Number of environments
+        obs_dim: Observation dimension
+
+    Returns:
+        (jax_step, output_dims, leaves) where:
+            jax_step: Function (state_pytree, action) -> (new_state_pytree, obs, reward, done, info)
+            output_dims: Dict of output dimensions
+            leaves: State leaf info
+    """
+    leaves = get_struct_leaves(state)
+    num_state_leaves = len(leaves)
+
+    # Build state input parameters
+    state_input_params = []
+    state_output_params = []
+    copy_state_in = []
+    copy_state_out = []
+
+    for name, accessor, arr, dtype, ndim in leaves:
+        if ndim == 1:
+            arr_type = f"wp.array(dtype=wp.{dtype.__name__})"
+        elif ndim == 2:
+            arr_type = f"wp.array2d(dtype=wp.{dtype.__name__})"
+        else:
+            arr_type = f"wp.array{ndim}d(dtype=wp.{dtype.__name__})"
+
+        state_input_params.append(f"    {name}_in: {arr_type},")
+        state_output_params.append(f"    {name}_out: {arr_type},")
+        copy_state_in.append(f"    wp.copy(state.{accessor}, {name}_in)")
+        copy_state_out.append(f"    wp.copy({name}_out, state.{accessor})")
+
+    # Generate function with action input and obs/reward/done outputs
+    func_code = f'''
+def step_func(
+    action_in: wp.array(dtype=wp.int32),
+{chr(10).join(state_input_params)}
+{chr(10).join(state_output_params)}
+    obs_out: wp.array2d(dtype=wp.float32),
+    reward_out: wp.array(dtype=wp.float32),
+    done_out: wp.array(dtype=wp.float32),
+    returned_returns_out: wp.array(dtype=wp.float32),
+):
+    # Copy state arrays from JAX into Warp struct
+{chr(10).join(copy_state_in)}
+
+    # Call MDP step
+    new_state = step_fn(
+        state, action_in, config,
+        obs_buf, action_mask_buf, reward_buf, done_buf, info_buf
+    )
+
+    # Copy state arrays back
+{chr(10).join(copy_state_out)}
+
+    # Copy MDP outputs
+    wp.copy(obs_out, obs_buf)
+    wp.copy(reward_out, reward_buf)
+    wp.launch(copy_int_to_float, dim=num_envs, inputs=[done_buf, done_out])
+    wp.copy(returned_returns_out, state.returned_episode_return)
+'''
+
+    # Compile function
+    local_vars = {
+        'wp': wp,
+        'state': state,
+        'step_fn': step_fn,
+        'config': config,
+        'obs_buf': obs_buf,
+        'action_mask_buf': action_mask_buf,
+        'reward_buf': reward_buf,
+        'done_buf': done_buf,
+        'info_buf': info_buf,
+        'num_envs': num_envs,
+        'copy_int_to_float': _copy_int_to_float,
+    }
+    exec(func_code, local_vars)
+    step_func = local_vars['step_func']
+
+    # Total outputs: state arrays + obs + reward + done + returned_returns
+    num_outputs = num_state_leaves + 4
+    jax_step_raw = jax_callable(step_func, num_outputs=num_outputs)
+
+    # Build output_dims
+    output_dims = {}
+    for name, _, arr, _, _ in leaves:
+        output_dims[f"{name}_out"] = arr.shape
+    output_dims["obs_out"] = (num_envs, obs_dim)
+    output_dims["reward_out"] = (num_envs,)
+    output_dims["done_out"] = (num_envs,)
+    output_dims["returned_returns_out"] = (num_envs,)
+
+    # Create pytree wrapper
+    def jax_step(state_pytree: dict, action: jnp.ndarray):
+        """Step MDP - compatible with jax.lax.scan.
+
+        Args:
+            state_pytree: State as nested dict of JAX arrays
+            action: (num_envs,) int32 actions
+
+        Returns:
+            new_state_pytree: Updated state pytree
+            obs: (num_envs, obs_dim) observations
+            reward: (num_envs,) rewards
+            done: (num_envs,) done flags (float32)
+            returned_returns: (num_envs,) episode returns when done
+        """
+        # Flatten state pytree (sorted key order matches our leaves)
+        state_leaves, treedef = jax.tree_util.tree_flatten(state_pytree)
+
+        # Call jax_callable: action, state_in..., state_out..., obs, reward, done, returns
+        all_outputs = jax_step_raw(action, *state_leaves, output_dims=output_dims)
+
+        # Split outputs: first num_state_leaves are state, rest are obs/reward/done/returns
+        new_state_leaves = all_outputs[:num_state_leaves]
+        obs, reward, done, returned_returns = all_outputs[num_state_leaves:]
+
+        # Unflatten state back to pytree
+        new_state_pytree = jax.tree_util.tree_unflatten(treedef, new_state_leaves)
+
+        return new_state_pytree, obs, reward, done, returned_returns
+
+    return jax_step, output_dims, leaves
 
 
 # =============================================================================
@@ -46,32 +424,40 @@ def _copy_int_to_float(src: wp.array(dtype=wp.int32), dst: wp.array(dtype=wp.flo
 
 def create_jax_step(
     mdp: MDPSpec,
-) -> Tuple[jnp.ndarray, Callable]:
-    """Create a JAX-callable step function from an MDPSpec.
+    scannable: bool = True,
+) -> Tuple[dict, jnp.ndarray, Callable]:
+    """Create a stateless JAX step function from an MDPSpec.
 
-    Uses jax_callable for GPU-only integration (no CPU round-trips).
-    Automatically wraps with episode logging for return tracking.
-
-    Uses the MDPSpec's pre-wrapped init/step functions (e.g., with NESW
-    action decoding) rather than creating new ones from the raw module.
+    State flows as a pytree (nested dict of arrays) - truly stateless.
 
     Args:
         mdp: MDPSpec from registry.make()
+        scannable: If True (default), returns a step function compatible with
+            jax.lax.scan. If False, uses DLPack conversion (Python loop only).
 
     Returns:
-        (initial_obs, step_fn) where:
+        (initial_state, initial_obs, step_fn) where:
+            initial_state: State as pytree (nested dict of JAX arrays)
             initial_obs: JAX array (num_envs, obs_dim)
-            step_fn(action) -> (obs, reward, done, returned_returns)
+            step_fn(state, action) -> (new_state, obs, reward, done, returned_returns)
 
-    Example:
+    Example with jax.lax.scan:
         from registry import make
         from core.jax_wrapper import create_jax_step
 
         mdp = make("gridworld-maze-v0", num_envs=64)
-        initial_obs, step_fn = create_jax_step(mdp)
+        state, obs, step_fn = create_jax_step(mdp)
 
-        # In training loop:
-        next_obs, reward, done, returned_returns = step_fn(action)
+        # With jax.lax.scan (fast, no Python overhead):
+        def scan_step(carry, action):
+            state, obs = carry
+            new_state, obs, reward, done, returns = step_fn(state, action)
+            return (new_state, obs), (obs, reward, done)
+
+        actions = jnp.zeros((100, 64), dtype=jnp.int32)
+        (final_state, final_obs), trajectory = jax.lax.scan(
+            scan_step, (state, obs), actions
+        )
     """
     num_envs = mdp.num_envs
     obs_dim = mdp.obs_type.spec.size
@@ -84,7 +470,7 @@ def create_jax_step(
     # Initialize MDP - allocates state and all buffers
     # Order: state, config, obs, action_mask, reward, done, info
     result = init_fn(mdp.config)
-    state = result[0]
+    warp_state = result[0]
     mdp_config = result[1]
     obs_buf = result[2]
     action_mask_buf = result[3]
@@ -92,55 +478,61 @@ def create_jax_step(
     done_buf = result[5]
     info_buf = result[6]
 
-    warp_state = [state]  # Mutable reference for step updates
-
-    # Define jax_callable step function
-    def jax_step_func(
-        action: wp.array(dtype=wp.int32),
-        # Outputs (allocated by jax_callable)
-        obs_out: wp.array2d(dtype=wp.float32),
-        reward_out: wp.array(dtype=wp.float32),
-        done_out: wp.array(dtype=wp.float32),
-        returned_returns_out: wp.array(dtype=wp.float32),
-    ):
-        """Step MDP and copy outputs to JAX-allocated buffers."""
-        warp_state[0] = step_fn(
-            warp_state[0], action, mdp_config,
-            obs_buf, action_mask_buf, reward_buf, done_buf, info_buf
+    if scannable:
+        # Build scannable step function (state arrays flow through jax_callable)
+        env_step, _, _ = build_scannable_mdp_step(
+            warp_state,
+            step_fn,
+            mdp_config,
+            obs_buf,
+            action_mask_buf,
+            reward_buf,
+            done_buf,
+            info_buf,
+            num_envs,
+            obs_dim,
         )
-        wp.copy(obs_out, obs_buf)
-        wp.copy(reward_out, reward_buf)
-        wp.launch(_copy_int_to_float, dim=num_envs, inputs=[done_buf, done_out])
-        wp.copy(returned_returns_out, warp_state[0].returned_episode_return)
+    else:
+        # Legacy: DLPack conversion (Python loop only, no scan)
+        warp_state_ref = [warp_state]
 
-    jax_step = jax_callable(jax_step_func, num_outputs=4)
+        def jax_step_func(
+            action: wp.array(dtype=wp.int32),
+            obs_out: wp.array2d(dtype=wp.float32),
+            reward_out: wp.array(dtype=wp.float32),
+            done_out: wp.array(dtype=wp.float32),
+            returned_returns_out: wp.array(dtype=wp.float32),
+        ):
+            warp_state_ref[0] = step_fn(
+                warp_state_ref[0], action, mdp_config,
+                obs_buf, action_mask_buf, reward_buf, done_buf, info_buf
+            )
+            wp.copy(obs_out, obs_buf)
+            wp.copy(reward_out, reward_buf)
+            wp.launch(_copy_int_to_float, dim=num_envs, inputs=[done_buf, done_out])
+            wp.copy(returned_returns_out, warp_state_ref[0].returned_episode_return)
 
-    output_dims = {
-        "obs_out": (num_envs, obs_dim),
-        "reward_out": (num_envs,),
-        "done_out": (num_envs,),
-        "returned_returns_out": (num_envs,),
-    }
+        jax_step = jax_callable(jax_step_func, num_outputs=4)
+        output_dims = {
+            "obs_out": (num_envs, obs_dim),
+            "reward_out": (num_envs,),
+            "done_out": (num_envs,),
+            "returned_returns_out": (num_envs,),
+        }
 
-    def env_step(action: jnp.ndarray) -> Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray]:
-        """Step environment via jax_callable (GPU-only).
-
-        Args:
-            action: JAX int32 array (num_envs,)
-
-        Returns:
-            obs: (num_envs, obs_dim) float32
-            reward: (num_envs,) float32
-            done: (num_envs,) float32
-            returned_returns: (num_envs,) float32 - episode returns when done
-        """
-        obs, reward, done, returned_returns = jax_step(action, output_dims=output_dims)
-        return obs, reward, done, returned_returns
+        def env_step(state_pytree: dict, action: jnp.ndarray):
+            pytree_to_warp_struct(state_pytree, warp_state_ref[0])
+            obs, reward, done, returned_returns = jax_step(action, output_dims=output_dims)
+            new_state_pytree = warp_struct_to_pytree(warp_state_ref[0])
+            return new_state_pytree, obs, reward, done, returned_returns
 
     # Initial observation via DLPack (stays on GPU)
     initial_obs = jax.dlpack.from_dlpack(obs_buf)
 
-    return initial_obs, env_step
+    # Initial state as pytree
+    initial_state = warp_struct_to_pytree(warp_state)
+
+    return initial_state, initial_obs, env_step
 
 
 # =============================================================================
