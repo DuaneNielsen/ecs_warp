@@ -1,12 +1,7 @@
 """PPO with native Warp interface.
 
 Uses jax_callable for GPU-only integration (no CPU round-trips).
-Uses native log_episodes wrapper for episode tracking.
-
-Key patterns:
-- create_jax_step wraps Warp step function as JAX primitive (data stays on GPU)
-- State flows as pytree through jax.lax.scan (truly stateless)
-- log_episodes wrapper tracks episode returns/lengths natively in Warp
+State flows as pytree through jax.lax.scan (truly stateless).
 """
 import sys
 import os
@@ -27,7 +22,7 @@ from flax.training.train_state import TrainState
 import distrax
 
 from registry import make
-from core.jax_wrapper import create_jax_step
+from core.jax_wrapper import create_jax_step, pytree_to_warp_struct
 
 
 class ActorCritic(nn.Module):
@@ -40,63 +35,43 @@ class ActorCritic(nn.Module):
             activation = nn.relu
         else:
             activation = nn.tanh
-        actor_mean = nn.Dense(
-            64, kernel_init=orthogonal(np.sqrt(2)), bias_init=constant(0.0)
-        )(x)
+        actor_mean = nn.Dense(64, kernel_init=orthogonal(np.sqrt(2)), bias_init=constant(0.0))(x)
         actor_mean = activation(actor_mean)
-        actor_mean = nn.Dense(
-            64, kernel_init=orthogonal(np.sqrt(2)), bias_init=constant(0.0)
-        )(actor_mean)
+        actor_mean = nn.Dense(64, kernel_init=orthogonal(np.sqrt(2)), bias_init=constant(0.0))(actor_mean)
         actor_mean = activation(actor_mean)
-        actor_mean = nn.Dense(
-            self.action_dim, kernel_init=orthogonal(0.01), bias_init=constant(0.0)
-        )(actor_mean)
+        actor_mean = nn.Dense(self.action_dim, kernel_init=orthogonal(0.01), bias_init=constant(0.0))(actor_mean)
         pi = distrax.Categorical(logits=actor_mean)
 
-        critic = nn.Dense(
-            64, kernel_init=orthogonal(np.sqrt(2)), bias_init=constant(0.0)
-        )(x)
+        critic = nn.Dense(64, kernel_init=orthogonal(np.sqrt(2)), bias_init=constant(0.0))(x)
         critic = activation(critic)
-        critic = nn.Dense(
-            64, kernel_init=orthogonal(np.sqrt(2)), bias_init=constant(0.0)
-        )(critic)
+        critic = nn.Dense(64, kernel_init=orthogonal(np.sqrt(2)), bias_init=constant(0.0))(critic)
         critic = activation(critic)
-        critic = nn.Dense(1, kernel_init=orthogonal(1.0), bias_init=constant(0.0))(
-            critic
-        )
+        critic = nn.Dense(1, kernel_init=orthogonal(1.0), bias_init=constant(0.0))(critic)
 
         return pi, jnp.squeeze(critic, axis=-1)
 
 
-def make_train(config):
-    num_updates = int(
-        config["TOTAL_TIMESTEPS"] // config["NUM_STEPS"] // config["NUM_ENVS"]
-    )
+def make_ppo(config, mdp):
+    """Create PPO trainer for a given MDP.
 
-    # ==========================================================================
-    # Native Warp MDP setup via create_jax_step
-    # ==========================================================================
-    mdp = make(config["ENV_NAME"], num_envs=config["NUM_ENVS"])
+    Returns (init_fn, train_step_fn, network) where:
+    - init_fn(rng) -> (train_state, env_state, obs, rng)
+    - train_step_fn(train_state, env_state, obs, rng) -> (train_state, env_state, obs, rng, mean_return)
+    - network: the ActorCritic network for running eval
+    """
     num_envs = mdp.num_envs
     obs_dim = mdp.obs_type.spec.size
     num_actions = mdp.action_spec.n
 
-    # Create JAX-callable step function (GPU-only, no CPU round-trip)
-    # Stateless: state pytree flows in/out
+    # Create JAX step function
     initial_state, initial_obs, env_step = create_jax_step(mdp)
 
-    # ==========================================================================
-    # Network and optimizer
-    # ==========================================================================
     network = ActorCritic(num_actions, activation=config["ACTIVATION"])
 
     def linear_schedule(count):
-        frac = 1.0 - (count // (config["NUM_MINIBATCHES"] * config["UPDATE_EPOCHS"])) / num_updates
+        total_updates = int(config["TOTAL_TIMESTEPS"] // config["NUM_STEPS"] // config["NUM_ENVS"])
+        frac = 1.0 - (count // (config["NUM_MINIBATCHES"] * config["UPDATE_EPOCHS"])) / total_updates
         return config["LR"] * frac
-
-    # ==========================================================================
-    # Jitted functions
-    # ==========================================================================
 
     @jax.jit
     def get_action_and_value(params, obs, rng):
@@ -181,22 +156,13 @@ def make_train(config):
         )
         return train_state, losses
 
-    # ==========================================================================
-    # Trajectory collection with scan (truly stateless - state flows through)
-    # ==========================================================================
-
     def collect_trajectory(params, state, obs, rng):
-        """Collect trajectory using JAX scan with full state recording."""
+        """Collect trajectory using JAX scan."""
         def _step(carry, _):
             state, obs, rng = carry
             rng, action_rng = jax.random.split(rng)
-
-            # Get action from policy
             action, value, log_prob = get_action_and_value(params, obs, action_rng)
-
-            # Step environment - state flows through (scannable!)
             new_state, next_obs, reward, done, returned_returns = env_step(state, action)
-
             transition = {
                 "obs": obs,
                 "action": action,
@@ -205,38 +171,22 @@ def make_train(config):
                 "reward": reward,
                 "done": done,
                 "returned_returns": returned_returns,
-                "state": state,  # Record full state pytree
             }
-
             return (new_state, next_obs, rng), transition
 
         (final_state, final_obs, _), trajectory = jax.lax.scan(
             _step, (state, obs, rng), None, length=config["NUM_STEPS"]
         )
-
         return final_state, final_obs, trajectory
 
-    # ==========================================================================
-    # Single training step
-    # ==========================================================================
-
     def train_step(train_state, state, obs, rng):
-        """One training iteration: collect rollout + PPO update.
-
-        Returns trajectory with full state pytrees for replay.
-        """
+        """One training step: collect rollout + PPO update."""
         rng, rollout_rng = jax.random.split(rng)
-        final_state, final_obs, trajectory = collect_trajectory(
-            train_state.params, state, obs, rollout_rng
-        )
+        final_state, final_obs, trajectory = collect_trajectory(train_state.params, state, obs, rollout_rng)
 
-        # Compute GAE
         last_val = get_value(train_state.params, final_obs)
-        advantages, returns = compute_gae(
-            trajectory["reward"], trajectory["value"], trajectory["done"], last_val
-        )
+        advantages, returns = compute_gae(trajectory["reward"], trajectory["value"], trajectory["done"], last_val)
 
-        # Flatten batch
         batch = (
             trajectory["obs"].reshape(-1, obs_dim),
             trajectory["action"].reshape(-1),
@@ -246,28 +196,17 @@ def make_train(config):
             returns.reshape(-1),
         )
 
-        # PPO update
         rng, update_rng = jax.random.split(rng)
-        train_state, losses = update_step(train_state, batch, update_rng)
+        train_state, _ = update_step(train_state, batch, update_rng)
 
-        # Metric for logging
         mean_return = trajectory["returned_returns"][-1].mean()
+        return train_state, final_state, final_obs, rng, mean_return
 
-        return train_state, final_state, final_obs, rng, mean_return, trajectory
-
-    # ==========================================================================
-    # Main training
-    # ==========================================================================
-
-    def train(rng):
-        import time as t
-        t0 = t.time()
-        print(f"    [train +{t.time()-t0:.2f}s] Initializing network...")
-
+    def init_fn(rng):
+        """Initialize training state."""
         rng, init_rng = jax.random.split(rng)
         init_x = jnp.zeros((obs_dim,))
         network_params = network.init(init_rng, init_x)
-        print(f"    [train +{t.time()-t0:.2f}s] Network initialized")
 
         if config["ANNEAL_LR"]:
             tx = optax.chain(
@@ -280,62 +219,25 @@ def make_train(config):
                 optax.adam(config["LR"], eps=1e-5),
             )
 
-        train_state = TrainState.create(
-            apply_fn=network.apply,
-            params=network_params,
-            tx=tx,
-        )
-        print(f"    [train +{t.time()-t0:.2f}s] TrainState created")
+        train_state = TrainState.create(apply_fn=network.apply, params=network_params, tx=tx)
+        return train_state, initial_state, initial_obs, rng
 
-        # Training loop - Python loop, state flows as pytree
-        state = initial_state
-        obs = initial_obs
-
-        all_returns = []
-        all_trajectories = []  # Full trajectory recording (pytrees from scan)
-
-        print(f"    [train +{t.time()-t0:.2f}s] Starting updates...")
-        for update in range(num_updates):
-            if update == 0:
-                print(f"    [train +{t.time()-t0:.2f}s] First update...")
-
-            train_state, state, obs, rng, mean_return, trajectory = train_step(
-                train_state, state, obs, rng
-            )
-
-            if update == 0:
-                print(f"    [train +{t.time()-t0:.2f}s] First update done")
-
-            all_returns.append(float(mean_return))
-            # Store trajectory state pytrees (shape: [num_steps, num_envs, ...])
-            all_trajectories.append(trajectory["state"])
-
-        metrics = {"mean_return": jnp.array(all_returns)}
-
-        return {"train_state": train_state, "metrics": metrics, "trajectories": all_trajectories}
-
-    return train
+    return init_fn, train_step, network
 
 
 if __name__ == "__main__":
     import time as time_module
 
-    t_start = time_module.time()
-    print(f"[{time_module.time()-t_start:.2f}s] Starting...")
-
-    # Enable JAX persistent compilation cache
     os.environ.setdefault("JAX_COMPILATION_CACHE_DIR", "/tmp/jax_cache")
     jax.config.update("jax_compilation_cache_dir", "/tmp/jax_cache")
-    print(f"[{time_module.time()-t_start:.2f}s] JAX cache configured")
 
     wp.init()
-    print(f"[{time_module.time()-t_start:.2f}s] Warp initialized")
 
     config = {
         "LR": 2.5e-4,
         "NUM_ENVS": 64,
         "NUM_STEPS": 128,
-        "TOTAL_TIMESTEPS": 1e5,  # 100k for testing
+        "TOTAL_TIMESTEPS": 8e5,
         "UPDATE_EPOCHS": 4,
         "NUM_MINIBATCHES": 4,
         "GAMMA": 0.99,
@@ -347,105 +249,93 @@ if __name__ == "__main__":
         "ACTIVATION": "tanh",
         "ENV_NAME": "gridworld-tmaze-v0",
         "ANNEAL_LR": True,
-        "DEBUG": True,
+        "TRAIN_INTERVAL": 50,  # Updates between evals
+        "EVAL_STEPS": 200,     # Steps per eval
     }
 
-    print(f"[{time_module.time()-t_start:.2f}s] Creating RNG...")
     rng = jax.random.PRNGKey(42)
-    print(f"[{time_module.time()-t_start:.2f}s] Calling make_train...")
-    train_fn = make_train(config)
-    print(f"[{time_module.time()-t_start:.2f}s] make_train done")
+
+    # Create training MDP and PPO
+    train_mdp = make(config["ENV_NAME"], num_envs=config["NUM_ENVS"])
+    init_fn, train_step, network = make_ppo(config, train_mdp)
+
+    # Create eval MDPs (smaller for visualization)
+    eval_mdp_greedy = make(config["ENV_NAME"], num_envs=4)
+    eval_mdp_sample = make(config["ENV_NAME"], num_envs=4)
+
+    greedy_state, greedy_obs, greedy_step = create_jax_step(eval_mdp_greedy)
+    sample_state, sample_obs, sample_step = create_jax_step(eval_mdp_sample)
+
+    # Renderers
+    renderer_greedy = eval_mdp_greedy.create_renderer("gpu", tile_size=32, grid_cols=2, title="Eval (Greedy)")
+    renderer_sample = eval_mdp_sample.create_renderer("gpu", tile_size=32, grid_cols=2, title="Eval (Sample)")
+    ascii_renderer = eval_mdp_greedy.create_renderer("ascii")
+
+    # Warp states for rendering
+    viz_greedy = eval_mdp_greedy.init(eval_mdp_greedy.config)[0]
+    viz_sample = eval_mdp_sample.init(eval_mdp_sample.config)[0]
 
     num_updates = int(config["TOTAL_TIMESTEPS"] // config["NUM_STEPS"] // config["NUM_ENVS"])
-    print("PPO Native - Fast JAX scan training")
-    print(f"  {config['NUM_ENVS']} envs, {config['NUM_STEPS']} steps/rollout, {num_updates} updates")
+    train_interval = config["TRAIN_INTERVAL"]
 
-    print(f"[{time_module.time()-t_start:.2f}s] Starting training (JIT compile on first update)...")
-    t0 = time_module.time()
-    out = train_fn(rng)
-    elapsed = time_module.time() - t0
-    print(f"[{time_module.time()-t_start:.2f}s] Training complete")
+    print(f"PPO Training: {config['NUM_ENVS']} envs, {num_updates} updates")
+    print(f"Eval every {train_interval} updates")
 
-    # Print metrics
-    mean_returns = out["metrics"]["mean_return"]
-    print(f"\nDone in {elapsed:.1f}s ({config['TOTAL_TIMESTEPS']/elapsed:.0f} steps/sec)")
-    print(f"Final mean return: {mean_returns[-1]:.2f}")
-    print(f"Max mean return: {mean_returns.max():.2f}")
+    # Initialize
+    train_state, env_state, obs, rng = init_fn(rng)
+    update_count = 0
+    t_start = time_module.time()
 
-    # Learning curve
-    print("\nLearning curve:")
-    for i in range(0, len(mean_returns), max(1, len(mean_returns) // 6)):
-        print(f"  update {i:3d}: {mean_returns[i]:.2f}")
+    # Train + eval loop
+    while update_count < num_updates and renderer_greedy.is_running() and renderer_sample.is_running():
+        # Train for train_interval updates
+        t0 = time_module.time()
+        for _ in range(min(train_interval, num_updates - update_count)):
+            train_state, env_state, obs, rng, mean_return = train_step(train_state, env_state, obs, rng)
+            update_count += 1
+        wp.synchronize()
+        elapsed = time_module.time() - t0
+        print(f"Updates {update_count}/{num_updates}: mean_return={float(mean_return):.2f} ({elapsed:.1f}s)")
 
-    # ==========================================================================
-    # Replay recorded trajectories
-    # ==========================================================================
-    from core.jax_wrapper import pytree_to_warp_struct, pytree_to_numpy
+        # Eval
+        params = train_state.params
+        eval_rng = jax.random.PRNGKey(update_count)
 
-    trajectories = out["trajectories"]
-    num_updates = len(trajectories)
-    num_steps = config["NUM_STEPS"]
-    total_steps = num_updates * num_steps
-    print(f"\nRecorded {num_updates} updates × {num_steps} steps = {total_steps} total steps")
+        # Reset eval states
+        greedy_state, greedy_obs, _ = create_jax_step(eval_mdp_greedy)
+        sample_state, sample_obs, _ = create_jax_step(eval_mdp_sample)
 
-    # Convert to numpy for easier slicing (moves off GPU)
-    print("Converting trajectories to numpy...")
-    traj_numpy = [pytree_to_numpy(t) for t in trajectories]
-
-    # Create viz env for replay (show first 4 of 64 training envs)
-    viz_mdp = make(config["ENV_NAME"], num_envs=4)
-    viz_result = viz_mdp.init(viz_mdp.config)
-    viz_state = viz_result[0]
-
-    renderer = viz_mdp.create_renderer("gpu", tile_size=32, grid_cols=2)
-    print(f"Replaying training trajectory...")
-
-    # Replay every Nth frame to keep it reasonable
-    total_frames = sum(t["pos"]["x"].shape[0] for t in traj_numpy)
-    target_frames = 500
-    step_size = max(1, total_frames // target_frames)
-
-    frame_count = 0
-    for update_idx, traj in enumerate(traj_numpy):
-        # traj["pos"]["x"] has shape [num_steps, num_envs]
-        for step_idx in range(traj["pos"]["x"].shape[0]):
-            frame_count += 1
-            if frame_count % step_size != 0:
-                continue
-
-            if not renderer.is_running():
+        for eval_step in range(config["EVAL_STEPS"]):
+            if not renderer_greedy.is_running() or not renderer_sample.is_running():
                 break
 
-            # Extract positions for first 4 envs
-            pos_x = traj["pos"]["x"][step_idx, :4].astype(np.int32)
-            pos_y = traj["pos"]["y"][step_idx, :4].astype(np.int32)
-
-            wp.copy(viz_state.pos.x, wp.array(pos_x, dtype=wp.int32))
-            wp.copy(viz_state.pos.y, wp.array(pos_y, dtype=wp.int32))
+            # Greedy
+            pi, _ = network.apply(params, greedy_obs)
+            action = jnp.argmax(pi.logits, axis=-1)
+            greedy_state, greedy_obs, _, _, _ = greedy_step(greedy_state, action)
+            pytree_to_warp_struct(greedy_state, viz_greedy)
             wp.synchronize()
+            if eval_step < 5:
+                print(f"\n=== Eval step {eval_step} ===")
+                print(f"Action: {int(action[0])}")
+                print(ascii_renderer.render(viz_greedy))
+            renderer_greedy.render(viz_greedy)
 
-            renderer.render(viz_state)
-            time_module.sleep(0.02)  # ~50 fps
+            # Sample
+            pi, _ = network.apply(params, sample_obs)
+            eval_rng, action_rng = jax.random.split(eval_rng)
+            action = pi.sample(seed=action_rng)
+            sample_state, sample_obs, _, _, _ = sample_step(sample_state, action)
+            pytree_to_warp_struct(sample_state, viz_sample)
+            wp.synchronize()
+            renderer_sample.render(viz_sample)
+            time_module.sleep(0.03)
 
-        if not renderer.is_running():
-            break
+    renderer_greedy.close()
+    renderer_sample.close()
 
-        if update_idx % 2 == 0:
-            print(f"  Update {update_idx}/{num_updates}")
+    print(f"\nDone: {update_count} updates in {time_module.time()-t_start:.1f}s")
 
-    # Keep window open for a bit
-    print("  Done! Holding final state...")
-    for _ in range(30):
-        if not renderer.is_running():
-            break
-        renderer.render(viz_state)
-        time_module.sleep(0.1)
-
-    renderer.close()
-    print("Done!")
-
-    # Force clean exit to avoid JAX/Warp DLPack cleanup race condition
     wp.synchronize()
     jax.clear_caches()
-    import os
     os._exit(0)
