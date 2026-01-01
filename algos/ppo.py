@@ -8,6 +8,10 @@ Key patterns:
 - Warp state held in closure (not passed through JAX)
 - log_episodes wrapper tracks episode returns/lengths natively in Warp
 """
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
 import jax
 import jax.numpy as jnp
 import flax.linen as nn
@@ -70,8 +74,8 @@ def make_train(config):
     # ==========================================================================
     mdp = make(config["ENV_NAME"], num_envs=config["NUM_ENVS"])
     num_envs = mdp.num_envs
-    obs_dim = mdp.obs_dim
-    num_actions = mdp.num_actions
+    obs_dim = mdp.obs_type.spec.size
+    num_actions = mdp.action_spec.n
 
     # Create JAX-callable step function (GPU-only, no CPU round-trip)
     initial_obs, env_step = create_jax_step(mdp)
@@ -298,7 +302,7 @@ if __name__ == "__main__":
         "VF_COEF": 0.5,
         "MAX_GRAD_NORM": 0.5,
         "ACTIVATION": "tanh",
-        "ENV_NAME": "gridworld-32x32-v0",
+        "ENV_NAME": "gridworld-tmaze-v0",
         "ANNEAL_LR": True,
         "DEBUG": True,
     }
