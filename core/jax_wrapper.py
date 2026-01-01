@@ -25,7 +25,7 @@ from typing import Any, Tuple, Optional, Callable
 from dataclasses import dataclass
 
 from core.mdp_core import create_mdp_from_module
-from core.mdp_wrappers import log_episodes
+from core.mdp_wrappers import wrap_step_with_logging
 from registry import MDPSpec
 
 
@@ -46,18 +46,17 @@ def _copy_int_to_float(src: wp.array(dtype=wp.int32), dst: wp.array(dtype=wp.flo
 
 def create_jax_step(
     mdp: MDPSpec,
-    obs_fn: Optional[Callable] = None,
-    obs_struct: Optional[Any] = None,
 ) -> Tuple[jnp.ndarray, Callable]:
     """Create a JAX-callable step function from an MDPSpec.
 
     Uses jax_callable for GPU-only integration (no CPU round-trips).
-    Automatically wraps with log_episodes for episode tracking.
+    Automatically wraps with episode logging for return tracking.
+
+    Uses the MDPSpec's pre-wrapped init/step functions (e.g., with NESW
+    action decoding) rather than creating new ones from the raw module.
 
     Args:
         mdp: MDPSpec from registry.make()
-        obs_fn: Optional observation function override (default: module.obs_flat_f)
-        obs_struct: Optional observation struct override (default: module.FlatObs)
 
     Returns:
         (initial_obs, step_fn) where:
@@ -75,25 +74,24 @@ def create_jax_step(
         next_obs, reward, done, returned_returns = step_fn(action)
     """
     num_envs = mdp.num_envs
-    obs_dim = mdp.obs_dim
+    obs_dim = mdp.obs_type.spec.size
 
-    # Wrap with log_episodes for episode tracking
-    wrapped_module = log_episodes(mdp.module)
-
-    # Use flat obs by default (for JAX integration)
-    if obs_fn is None:
-        obs_fn = mdp.module.obs_flat_f
-    if obs_struct is None:
-        obs_struct = mdp.module.FlatObs
-
-    # Override Obs struct for allocator
-    wrapped_module.Obs = obs_struct
-
-    # Create MDP functions with obs override
-    init_fn, step_fn = create_mdp_from_module(wrapped_module, obs_f=obs_fn)
+    # Wrap mdp.init/step with episode logging (preserves action wrapping)
+    init_fn, step_fn, ExtendedState = wrap_step_with_logging(
+        mdp.init, mdp.step, mdp.module.State, mdp.config
+    )
 
     # Initialize MDP - allocates state and all buffers
-    state, mdp_config, obs_buf, action_mask_buf, reward_buf, done_buf, info_buf = init_fn(mdp.config)
+    # Order: state, config, obs, action_mask, reward, done, info
+    result = init_fn(mdp.config)
+    state = result[0]
+    mdp_config = result[1]
+    obs_buf = result[2]
+    action_mask_buf = result[3]
+    reward_buf = result[4]
+    done_buf = result[5]
+    info_buf = result[6]
+
     warp_state = [state]  # Mutable reference for step updates
 
     # Define jax_callable step function
@@ -110,7 +108,7 @@ def create_jax_step(
             warp_state[0], action, mdp_config,
             obs_buf, action_mask_buf, reward_buf, done_buf, info_buf
         )
-        wp.copy(obs_out, obs_buf.data)
+        wp.copy(obs_out, obs_buf)
         wp.copy(reward_out, reward_buf)
         wp.launch(_copy_int_to_float, dim=num_envs, inputs=[done_buf, done_out])
         wp.copy(returned_returns_out, warp_state[0].returned_episode_return)
@@ -140,7 +138,7 @@ def create_jax_step(
         return obs, reward, done, returned_returns
 
     # Initial observation via DLPack (stays on GPU)
-    initial_obs = jax.dlpack.from_dlpack(obs_buf.data)
+    initial_obs = jax.dlpack.from_dlpack(obs_buf)
 
     return initial_obs, env_step
 

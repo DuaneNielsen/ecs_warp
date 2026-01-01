@@ -168,6 +168,74 @@ def _reset_episode_stats(
         episode_length[i] = 0
 
 
+def wrap_step_with_logging(init_fn, step_fn, state_cls, config):
+    """Wrap init/step functions with episode logging.
+
+    Unlike log_episodes (which wraps modules), this wraps already-created
+    init/step functions. Useful for wrapping MDPSpec's pre-wrapped functions.
+
+    Args:
+        init_fn: Init function (config) -> (state, config, obs, ...)
+        step_fn: Step function (state, action, config, ...) -> state
+        state_cls: State struct class (for extending)
+        config: Config struct (for num_worlds)
+
+    Returns:
+        (wrapped_init, wrapped_step, ExtendedState) tuple
+    """
+    from .mdp_core import extend_struct, copy_state_fields
+
+    # Extend state with episode tracking fields
+    ExtendedState = extend_struct(
+        state_cls,
+        episode_return=wp.array(dtype=wp.float32),
+        episode_length=wp.array(dtype=wp.int32),
+        returned_episode_return=wp.array(dtype=wp.float32),
+        returned_episode_length=wp.array(dtype=wp.int32),
+    )
+
+    def wrapped_init(cfg):
+        result = init_fn(cfg)
+        base_state = result[0]
+
+        # Create extended state
+        ext_state = ExtendedState()
+        copy_state_fields(base_state, ext_state, state_cls)
+        ext_state.episode_return = wp.zeros(cfg.num_worlds, dtype=wp.float32)
+        ext_state.episode_length = wp.zeros(cfg.num_worlds, dtype=wp.int32)
+        ext_state.returned_episode_return = wp.zeros(cfg.num_worlds, dtype=wp.float32)
+        ext_state.returned_episode_length = wp.zeros(cfg.num_worlds, dtype=wp.int32)
+
+        # Return with extended state
+        return (ext_state,) + result[1:]
+
+    # Store buffers for stats update
+    _reward_buf = [None]
+    _done_buf = [None]
+
+    def wrapped_step(state, action, cfg, obs, action_mask, reward, done, info):
+        _reward_buf[0] = reward
+        _done_buf[0] = done
+
+        # Call original step
+        new_state = step_fn(state, action, cfg, obs, action_mask, reward, done, info)
+
+        # Update episode stats
+        wp.launch(
+            _update_episode_stats,
+            dim=cfg.num_worlds,
+            inputs=[
+                reward, done,
+                state.episode_return, state.episode_length,
+                state.returned_episode_return, state.returned_episode_length,
+            ],
+        )
+
+        return new_state
+
+    return wrapped_init, wrapped_step, ExtendedState
+
+
 def log_episodes(base_module):
     """Wrap an MDP module to track episode returns and lengths.
 
@@ -250,6 +318,8 @@ def log_episodes(base_module):
         Obs=base_module.Obs,
         ActionMask=base_module.ActionMask,
         Info=base_module.Info,
+        OBS_TYPES=base_module.OBS_TYPES,
+        DEFAULT_OBS_TYPE=base_module.DEFAULT_OBS_TYPE,
         transition_f=base_module.transition_f,
         reward_f=reward_f,
         termination_f=termination_f,
