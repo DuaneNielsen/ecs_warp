@@ -214,7 +214,7 @@ def _make_gridworld(
     Returns:
         MDPSpec with NESW action interface (4 actions: up/down/left/right)
     """
-    from envs import gridworld, gridworld_levels
+    from envs import gridworld, gridworld_levels, gridworld_render
     from core.mdp_core import create_mdp_from_module, wrap_action_space
 
     # Allocate and configure
@@ -260,8 +260,8 @@ def _make_gridworld(
         max_steps=max_steps,
         available_obs_types=available_obs_types,
         state_renderers={
-            "ascii": gridworld.render,
-            "ascii_tiled": gridworld.render_tiled,
+            "ascii": gridworld_render.render,
+            "ascii_tiled": gridworld_render.render_tiled,
         },
     )
 

@@ -191,17 +191,10 @@ class Obs:
         return obs
 
 
-@wp.struct
-class FlatObs:
-    """Observation output (one-hot encoding of position for JAX integration)."""
-    data: wp.array2d(dtype=wp.float32)
-
-    @staticmethod
-    def allocate(config: Config) -> 'FlatObs':
-        obs = FlatObs()
-        obs_dim = config.grid_width * config.grid_height
-        obs.data = wp.zeros((config.num_worlds, obs_dim), dtype=wp.float32)
-        return obs
+def allocate_flat_obs(config: Config):
+    """Allocate flat observation array (one-hot encoding of position)."""
+    obs_dim = config.grid_width * config.grid_height
+    return wp.zeros((config.num_worlds, obs_dim), dtype=wp.float32)
 
 
 @wp.struct
@@ -254,30 +247,15 @@ IMG_CHANNEL_LAVA = 3
 NUM_IMG_CHANNELS = 4
 
 
-@wp.struct
-class ImageObs:
-    """Multi-channel image observation.
+def allocate_image_obs(config: Config):
+    """Allocate image observation array.
 
     Shape: (num_worlds, num_channels, grid_height, grid_width)
     Channels: 0=walls, 1=agent, 2=goals, 3=lava
     Values: 0 or 1 (binary)
     """
-    data: wp.array(dtype=wp.int32)  # Flattened: (num_worlds * num_channels * H * W)
-    num_worlds: int
-    num_channels: int
-    height: int
-    width: int
-
-    @staticmethod
-    def allocate(config: Config) -> 'ImageObs':
-        obs = ImageObs()
-        obs.num_worlds = config.num_worlds
-        obs.num_channels = NUM_IMG_CHANNELS
-        obs.height = config.grid_height
-        obs.width = config.grid_width
-        size = config.num_worlds * NUM_IMG_CHANNELS * config.grid_height * config.grid_width
-        obs.data = wp.zeros(size, dtype=wp.int32)
-        return obs
+    shape = (config.num_worlds, NUM_IMG_CHANNELS, config.grid_height, config.grid_width)
+    return wp.zeros(shape, dtype=wp.int32)
 
 
 # =============================================================================
@@ -436,43 +414,35 @@ def obs_flat_system(state: State, config: Config, obs_data: wp.array2d(dtype=wp.
 def image_obs_system(
     state: State,
     config: Config,
-    obs_data: wp.array(dtype=wp.int32),
+    obs_data: wp.array4d(dtype=wp.int32),
 ):
     """System: Generate multi-channel image observation.
 
     2D kernel: (num_worlds, grid_cells)
+    Output shape: (num_worlds, 4, grid_height, grid_width)
     Channels: 0=walls, 1=agent, 2=goals, 3=lava
     """
     world, cell = wp.tid()
 
     W = config.grid_width
-    H = config.grid_height
-    C = 4  # num channels
 
     # Cell coords
     x = cell % W
     y = cell // W
 
-    # Base index for this world in flattened (N, C, H, W) layout
-    world_stride = C * H * W
-    channel_stride = H * W
-
     # Get terrain at this cell
     terrain_val = state.terrain.data[world, cell]
 
     # Channel 0: Walls
-    walls_idx = world * world_stride + IMG_CHANNEL_WALLS * channel_stride + cell
-    obs_data[walls_idx] = wp.where(terrain_val == TERRAIN_WALL, 1, 0)
+    obs_data[world, IMG_CHANNEL_WALLS, y, x] = wp.where(terrain_val == TERRAIN_WALL, 1, 0)
 
     # Channel 1: Agent (1 if agent is at this cell)
     agent_x = state.pos.x[world, 0]
     agent_y = state.pos.y[world, 0]
-    agent_idx = world * world_stride + IMG_CHANNEL_AGENT * channel_stride + cell
-    obs_data[agent_idx] = wp.where((x == agent_x) and (y == agent_y), 1, 0)
+    obs_data[world, IMG_CHANNEL_AGENT, y, x] = wp.where((x == agent_x) and (y == agent_y), 1, 0)
 
     # Channel 2: Goals (1 if any goal is at this cell)
-    goals_idx = world * world_stride + IMG_CHANNEL_GOALS * channel_stride + cell
-    is_goal = int(0)  # Dynamic variable for loop mutation
+    is_goal = int(0)
     goal_count = state.goals.count[world]
     for g in range(MAX_GOALS):
         if g < goal_count:
@@ -480,11 +450,10 @@ def image_obs_system(
             gy = state.goals.y[world, g]
             if x == gx and y == gy:
                 is_goal = 1
-    obs_data[goals_idx] = is_goal
+    obs_data[world, IMG_CHANNEL_GOALS, y, x] = is_goal
 
     # Channel 3: Lava
-    lava_idx = world * world_stride + IMG_CHANNEL_LAVA * channel_stride + cell
-    obs_data[lava_idx] = wp.where(terrain_val == TERRAIN_LAVA, 1, 0)
+    obs_data[world, IMG_CHANNEL_LAVA, y, x] = wp.where(terrain_val == TERRAIN_LAVA, 1, 0)
 
 
 @wp.kernel
@@ -794,16 +763,47 @@ def obs_f(state, obs, config):
     wp.launch(obs_system, dim=config.num_worlds, inputs=[state, config, obs])
 
 
-def obs_flat_f(state, obs: FlatObs, config):
+def obs_flat_f(state, obs, config):
     """Observation: one-hot position encoding as flat 2D array for JAX."""
-    wp.launch(obs_flat_system, dim=config.num_worlds, inputs=[state, config, obs.data])
+    wp.launch(obs_flat_system, dim=config.num_worlds, inputs=[state, config, obs])
 
 
-def image_obs_f(state, obs: ImageObs, config):
+def image_obs_f(state, obs, config):
     """Observation: multi-channel image (walls, agent, goals, lava)."""
     n = config.num_worlds
     grid_size = config.grid_width * config.grid_height
-    wp.launch(image_obs_system, dim=(n, grid_size), inputs=[state, config, obs.data])
+    wp.launch(image_obs_system, dim=(n, grid_size), inputs=[state, config, obs])
+
+
+# =============================================================================
+# Observation Types Registry
+# =============================================================================
+
+from core.spec import ObsType
+
+# Required module export: dict of obs type name -> ObsType
+# spec=None means infer at bind time; provide spec directly if inference won't work
+OBS_TYPES: dict[str, ObsType] = {
+    "flat": ObsType(
+        name="flat",
+        allocate=allocate_flat_obs,
+        obs_f=obs_flat_f,
+    ),
+    "image": ObsType(
+        name="image",
+        allocate=allocate_image_obs,
+        obs_f=image_obs_f,
+    ),
+    "coords": ObsType(
+        name="coords",
+        allocate=Obs.allocate,
+        obs_f=obs_f,
+        # Composite obs: spec will be inferred as dict of field specs
+    ),
+}
+
+# Required module export: default obs type name
+DEFAULT_OBS_TYPE = "flat"
 
 
 def legal_actions_f(state, action_mask, config):
@@ -1007,99 +1007,9 @@ def configure_world_from_array(
 
 
 # =============================================================================
-# Visualization
+# Visualization (re-exported from gridworld_render for backward compatibility)
 # =============================================================================
 
-def render(state: State, config: Config, world_idx: int = 0) -> str:
-    """Render ASCII visualization of the grid for a specific world.
-
-    Characters:
-        @ = agent
-        G = goal
-        # = wall
-        ~ = lava
-        . = empty
-
-    Args:
-        state: Current game state
-        config: Grid configuration
-        world_idx: Which world to render (default 0)
-
-    Returns:
-        Multi-line string representation of the grid
-    """
-    terrain_np = state.terrain.data.numpy()
-    goals_x_np = state.goals.x.numpy()[world_idx]
-    goals_y_np = state.goals.y.numpy()[world_idx]
-    goals_count = state.goals.count.numpy()[world_idx]
-    pos_x = state.pos.x.numpy()[world_idx, 0]
-    pos_y = state.pos.y.numpy()[world_idx, 0]
-
-    # Build goal set for fast lookup
-    goal_set = {(goals_x_np[i], goals_y_np[i]) for i in range(goals_count)}
-
-    lines = []
-    lines.append("+" + "-" * config.grid_width + "+")
-    for y in range(config.grid_height - 1, -1, -1):
-        row = "|"
-        for x in range(config.grid_width):
-            terrain_val = terrain_np[world_idx, y * config.grid_width + x]
-            if x == pos_x and y == pos_y:
-                row += "@"  # Agent
-            elif (x, y) in goal_set:
-                row += "G"  # Goal
-            elif terrain_val == TERRAIN_WALL:
-                row += "#"  # Wall
-            elif terrain_val == TERRAIN_LAVA:
-                row += "~"  # Lava
-            else:
-                row += "."
-        row += "|"
-        lines.append(row)
-    lines.append("+" + "-" * config.grid_width + "+")
-    return "\n".join(lines)
-
-
-def render_tiled(state: State, config: Config, rows: int = 2, cols: int = 4) -> str:
-    """Render multiple worlds in a tiled grid layout.
-
-    Args:
-        state: Current game state
-        config: Grid configuration
-        rows: Number of rows in the tile grid
-        cols: Number of columns in the tile grid
-
-    Returns:
-        Multi-line string with worlds arranged in a grid.
-        Renders worlds 0 to (rows * cols - 1).
-    """
-    # Render each world
-    grids = []
-    for i in range(rows * cols):
-        if i < config.num_worlds:
-            grids.append(render(state, config, world_idx=i).split('\n'))
-        else:
-            # Empty placeholder if fewer worlds than tiles
-            h = config.grid_height + 2  # +2 for top/bottom borders
-            w = config.grid_width + 2   # +2 for side borders
-            grids.append([' ' * w] * h)
-
-    # Combine into tiled output
-    lines = []
-    for row in range(rows):
-        row_grids = grids[row * cols : (row + 1) * cols]
-        # Zip lines from each grid in this row
-        for line_idx in range(len(row_grids[0])):
-            line = '  '.join(g[line_idx] for g in row_grids)
-            lines.append(line)
-        if row < rows - 1:
-            lines.append('')  # Blank line between rows
-
-    return '\n'.join(lines)
-
-
-def print_grid(state: State, config: Config, world_idx: int = 0):
-    """Print ASCII visualization of the grid. See render() for details."""
-    print(render(state, config, world_idx))
+from envs.gridworld_render import render, render_tiled, print_grid
 
 
