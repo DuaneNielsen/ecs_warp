@@ -381,6 +381,9 @@ class GridRenderer:
         if not self.is_running():
             return
 
+        # Make this window the active OpenGL context (required for multiple windows)
+        self.window.switch_to()
+
         # Copy pixel buffer to numpy (GPU -> CPU)
         pixels_np = self.pixel_buffer.numpy()
 
