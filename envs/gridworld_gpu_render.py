@@ -251,6 +251,7 @@ class GridRenderer:
             height=self.total_height,
             caption=title,
             resizable=False,
+            style=pyglet.window.Window.WINDOW_STYLE_TOOL,  # Tool windows stay on top
         )
 
         # Cache for asset color arrays

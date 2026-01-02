@@ -237,7 +237,7 @@ if __name__ == "__main__":
         "LR": 2.5e-4,
         "NUM_ENVS": 64,
         "NUM_STEPS": 128,
-        "TOTAL_TIMESTEPS": 8e5,
+        "TOTAL_TIMESTEPS": 4.1e5,  # 50 updates
         "UPDATE_EPOCHS": 4,
         "NUM_MINIBATCHES": 4,
         "GAMMA": 0.99,
@@ -249,7 +249,7 @@ if __name__ == "__main__":
         "ACTIVATION": "tanh",
         "ENV_NAME": "gridworld-tmaze-v0",
         "ANNEAL_LR": True,
-        "TRAIN_INTERVAL": 50,  # Updates between evals
+        "TRAIN_INTERVAL": 10,  # Updates between evals
         "EVAL_STEPS": 200,     # Steps per eval
     }
 
@@ -269,7 +269,6 @@ if __name__ == "__main__":
     # Renderers
     renderer_greedy = eval_mdp_greedy.create_renderer("gpu", tile_size=32, grid_cols=2, title="Eval (Greedy)")
     renderer_sample = eval_mdp_sample.create_renderer("gpu", tile_size=32, grid_cols=2, title="Eval (Sample)")
-    ascii_renderer = eval_mdp_greedy.create_renderer("ascii")
 
     # Warp states for rendering
     viz_greedy = eval_mdp_greedy.init(eval_mdp_greedy.config)[0]
@@ -305,7 +304,14 @@ if __name__ == "__main__":
         greedy_state, greedy_obs, _ = create_jax_step(eval_mdp_greedy)
         sample_state, sample_obs, _ = create_jax_step(eval_mdp_sample)
 
-        for eval_step in range(config["EVAL_STEPS"]):
+        # Initial render
+        pytree_to_warp_struct(greedy_state, viz_greedy)
+        pytree_to_warp_struct(sample_state, viz_sample)
+        wp.synchronize()
+        renderer_greedy.render(viz_greedy)
+        renderer_sample.render(viz_sample)
+
+        for _ in range(config["EVAL_STEPS"]):
             if not renderer_greedy.is_running() or not renderer_sample.is_running():
                 break
 
@@ -315,10 +321,6 @@ if __name__ == "__main__":
             greedy_state, greedy_obs, _, _, _ = greedy_step(greedy_state, action)
             pytree_to_warp_struct(greedy_state, viz_greedy)
             wp.synchronize()
-            if eval_step < 5:
-                print(f"\n=== Eval step {eval_step} ===")
-                print(f"Action: {int(action[0])}")
-                print(ascii_renderer.render(viz_greedy))
             renderer_greedy.render(viz_greedy)
 
             # Sample
