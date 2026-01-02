@@ -66,12 +66,12 @@ def make_ppo(config, mdp):
     # Create JAX step function
     initial_state, initial_obs, env_step = create_jax_step(mdp)
 
-    network = ActorCritic(num_actions, activation=config["ACTIVATION"])
+    network = ActorCritic(num_actions, activation=config["activation"])
 
     def linear_schedule(count):
-        total_updates = int(config["TOTAL_TIMESTEPS"] // config["NUM_STEPS"] // config["NUM_ENVS"])
-        frac = 1.0 - (count // (config["NUM_MINIBATCHES"] * config["UPDATE_EPOCHS"])) / total_updates
-        return config["LR"] * frac
+        total_updates = int(config["total_timesteps"] // config["num_steps"] // config["num_envs"])
+        frac = 1.0 - (count // (config["num_minibatches"] * config["update_epochs"])) / total_updates
+        return config["lr"] * frac
 
     @jax.jit
     def get_action_and_value(params, obs, rng):
@@ -94,8 +94,8 @@ def make_ppo(config, mdp):
             value = values[t]
             next_value = jnp.where(t == num_steps - 1, last_val, values[t + 1])
             next_done = jnp.where(t == num_steps - 1, jnp.zeros_like(done), dones[t + 1])
-            delta = rewards[t] + config["GAMMA"] * next_value * (1 - next_done) - value
-            gae = delta + config["GAMMA"] * config["GAE_LAMBDA"] * (1 - done) * gae
+            delta = rewards[t] + config["gamma"] * next_value * (1 - next_done) - value
+            gae = delta + config["gamma"] * config["gae_lambda"] * (1 - done) * gae
             return gae, gae
 
         _, advantages = jax.lax.scan(_gae_step, jnp.zeros(num_envs), jnp.arange(num_steps - 1, -1, -1))
@@ -112,7 +112,7 @@ def make_ppo(config, mdp):
             pi, value = network.apply(params, mb_obs)
             log_prob = pi.log_prob(mb_actions)
 
-            value_pred_clipped = mb_values + (value - mb_values).clip(-config["CLIP_EPS"], config["CLIP_EPS"])
+            value_pred_clipped = mb_values + (value - mb_values).clip(-config["clip_eps"], config["clip_eps"])
             value_losses = jnp.square(value - mb_returns)
             value_losses_clipped = jnp.square(value_pred_clipped - mb_returns)
             value_loss = 0.5 * jnp.maximum(value_losses, value_losses_clipped).mean()
@@ -120,11 +120,11 @@ def make_ppo(config, mdp):
             ratio = jnp.exp(log_prob - mb_log_probs)
             adv_normalized = (mb_advantages - mb_advantages.mean()) / (mb_advantages.std() + 1e-8)
             loss_actor1 = ratio * adv_normalized
-            loss_actor2 = jnp.clip(ratio, 1.0 - config["CLIP_EPS"], 1.0 + config["CLIP_EPS"]) * adv_normalized
+            loss_actor2 = jnp.clip(ratio, 1.0 - config["clip_eps"], 1.0 + config["clip_eps"]) * adv_normalized
             policy_loss = -jnp.minimum(loss_actor1, loss_actor2).mean()
 
             entropy = pi.entropy().mean()
-            total_loss = policy_loss + config["VF_COEF"] * value_loss - config["ENT_COEF"] * entropy
+            total_loss = policy_loss + config["vf_coef"] * value_loss - config["ent_coef"] * entropy
             return total_loss, (value_loss, policy_loss, entropy)
 
         def _update_epoch(carry, _):
@@ -132,12 +132,12 @@ def make_ppo(config, mdp):
             rng, perm_rng = jax.random.split(rng)
 
             perm = jax.random.permutation(perm_rng, batch_size)
-            mb_obs = jnp.take(obs, perm, axis=0).reshape(config["NUM_MINIBATCHES"], -1, obs_dim)
-            mb_actions = jnp.take(actions, perm, axis=0).reshape(config["NUM_MINIBATCHES"], -1)
-            mb_log_probs = jnp.take(log_probs, perm, axis=0).reshape(config["NUM_MINIBATCHES"], -1)
-            mb_values = jnp.take(values, perm, axis=0).reshape(config["NUM_MINIBATCHES"], -1)
-            mb_advantages = jnp.take(advantages, perm, axis=0).reshape(config["NUM_MINIBATCHES"], -1)
-            mb_returns = jnp.take(returns, perm, axis=0).reshape(config["NUM_MINIBATCHES"], -1)
+            mb_obs = jnp.take(obs, perm, axis=0).reshape(config["num_minibatches"], -1, obs_dim)
+            mb_actions = jnp.take(actions, perm, axis=0).reshape(config["num_minibatches"], -1)
+            mb_log_probs = jnp.take(log_probs, perm, axis=0).reshape(config["num_minibatches"], -1)
+            mb_values = jnp.take(values, perm, axis=0).reshape(config["num_minibatches"], -1)
+            mb_advantages = jnp.take(advantages, perm, axis=0).reshape(config["num_minibatches"], -1)
+            mb_returns = jnp.take(returns, perm, axis=0).reshape(config["num_minibatches"], -1)
 
             def _update_minibatch(train_state, minibatch):
                 grad_fn = jax.value_and_grad(_loss_fn, has_aux=True)
@@ -152,7 +152,7 @@ def make_ppo(config, mdp):
             return (train_state, rng), losses
 
         (train_state, _), losses = jax.lax.scan(
-            _update_epoch, (train_state, rng), None, length=config["UPDATE_EPOCHS"]
+            _update_epoch, (train_state, rng), None, length=config["update_epochs"]
         )
         return train_state, losses
 
@@ -175,7 +175,7 @@ def make_ppo(config, mdp):
             return (new_state, next_obs, rng), transition
 
         (final_state, final_obs, _), trajectory = jax.lax.scan(
-            _step, (state, obs, rng), None, length=config["NUM_STEPS"]
+            _step, (state, obs, rng), None, length=config["num_steps"]
         )
         return final_state, final_obs, trajectory
 
@@ -208,15 +208,15 @@ def make_ppo(config, mdp):
         init_x = jnp.zeros((obs_dim,))
         network_params = network.init(init_rng, init_x)
 
-        if config["ANNEAL_LR"]:
+        if config["anneal_lr"]:
             tx = optax.chain(
-                optax.clip_by_global_norm(config["MAX_GRAD_NORM"]),
+                optax.clip_by_global_norm(config["max_grad_norm"]),
                 optax.adam(learning_rate=linear_schedule, eps=1e-5),
             )
         else:
             tx = optax.chain(
-                optax.clip_by_global_norm(config["MAX_GRAD_NORM"]),
-                optax.adam(config["LR"], eps=1e-5),
+                optax.clip_by_global_norm(config["max_grad_norm"]),
+                optax.adam(config["lr"], eps=1e-5),
             )
 
         train_state = TrainState.create(apply_fn=network.apply, params=network_params, tx=tx)
@@ -225,59 +225,62 @@ def make_ppo(config, mdp):
     return init_fn, train_step, network
 
 
+# Default config (keys match argparse dest names)
+DEFAULTS = dict(
+    lr=2.5e-4,
+    num_envs=64,
+    num_steps=128,
+    total_timesteps=4.1e5,
+    update_epochs=4,
+    num_minibatches=4,
+    gamma=0.99,
+    gae_lambda=0.95,
+    clip_eps=0.2,
+    ent_coef=0.01,
+    vf_coef=0.5,
+    max_grad_norm=0.5,
+    activation="tanh",
+    env="gridworld-tmaze-v0",
+    anneal_lr=True,
+    train_interval=10,
+    eval_steps=200,
+    seed=42,
+    no_eval=False,
+)
+
+
+def parse_args():
+    import argparse
+    p = argparse.ArgumentParser()
+    for k, v in DEFAULTS.items():
+        if isinstance(v, bool):
+            p.add_argument(f"--{k.replace('_', '-')}", action="store_true", default=v)
+        else:
+            p.add_argument(f"--{k.replace('_', '-')}", type=type(v), default=v)
+    return p.parse_args()
+
+
 if __name__ == "__main__":
     import time as time_module
+
+    args = parse_args()
+    config = vars(args)
 
     os.environ.setdefault("JAX_COMPILATION_CACHE_DIR", "/tmp/jax_cache")
     jax.config.update("jax_compilation_cache_dir", "/tmp/jax_cache")
 
     wp.init()
 
-    config = {
-        "LR": 2.5e-4,
-        "NUM_ENVS": 64,
-        "NUM_STEPS": 128,
-        "TOTAL_TIMESTEPS": 4.1e5,  # 50 updates
-        "UPDATE_EPOCHS": 4,
-        "NUM_MINIBATCHES": 4,
-        "GAMMA": 0.99,
-        "GAE_LAMBDA": 0.95,
-        "CLIP_EPS": 0.2,
-        "ENT_COEF": 0.01,
-        "VF_COEF": 0.5,
-        "MAX_GRAD_NORM": 0.5,
-        "ACTIVATION": "tanh",
-        "ENV_NAME": "gridworld-tmaze-v0",
-        "ANNEAL_LR": True,
-        "TRAIN_INTERVAL": 10,  # Updates between evals
-        "EVAL_STEPS": 200,     # Steps per eval
-    }
-
-    rng = jax.random.PRNGKey(42)
+    rng = jax.random.PRNGKey(config["seed"])
 
     # Create training MDP and PPO
-    train_mdp = make(config["ENV_NAME"], num_envs=config["NUM_ENVS"])
+    train_mdp = make(config["env"], num_envs=config["num_envs"])
     init_fn, train_step, network = make_ppo(config, train_mdp)
 
-    # Create eval MDPs (smaller for visualization)
-    eval_mdp_greedy = make(config["ENV_NAME"], num_envs=4)
-    eval_mdp_sample = make(config["ENV_NAME"], num_envs=4)
+    num_updates = int(config["total_timesteps"] // config["num_steps"] // config["num_envs"])
+    train_interval = config["train_interval"]
 
-    greedy_state, greedy_obs, greedy_step = create_jax_step(eval_mdp_greedy)
-    sample_state, sample_obs, sample_step = create_jax_step(eval_mdp_sample)
-
-    # Renderers
-    renderer_greedy = eval_mdp_greedy.create_renderer("gpu", tile_size=32, grid_cols=2, title="Eval (Greedy)")
-    renderer_sample = eval_mdp_sample.create_renderer("gpu", tile_size=32, grid_cols=2, title="Eval (Sample)")
-
-    # Warp states for rendering
-    viz_greedy = eval_mdp_greedy.init(eval_mdp_greedy.config)[0]
-    viz_sample = eval_mdp_sample.init(eval_mdp_sample.config)[0]
-
-    num_updates = int(config["TOTAL_TIMESTEPS"] // config["NUM_STEPS"] // config["NUM_ENVS"])
-    train_interval = config["TRAIN_INTERVAL"]
-
-    print(f"PPO Training: {config['NUM_ENVS']} envs, {num_updates} updates")
+    print(f"PPO Training: {config['num_envs']} envs, {num_updates} updates")
     print(f"Eval every {train_interval} updates")
 
     # Initialize
@@ -285,56 +288,70 @@ if __name__ == "__main__":
     update_count = 0
     t_start = time_module.time()
 
-    # Train + eval loop
-    while update_count < num_updates and renderer_greedy.is_running() and renderer_sample.is_running():
-        # Train for train_interval updates
-        t0 = time_module.time()
-        for _ in range(min(train_interval, num_updates - update_count)):
-            train_state, env_state, obs, rng, mean_return = train_step(train_state, env_state, obs, rng)
-            update_count += 1
-        wp.synchronize()
-        elapsed = time_module.time() - t0
-        print(f"Updates {update_count}/{num_updates}: mean_return={float(mean_return):.2f} ({elapsed:.1f}s)")
-
-        # Eval
-        params = train_state.params
-        eval_rng = jax.random.PRNGKey(update_count)
-
-        # Reset eval states
-        greedy_state, greedy_obs, _ = create_jax_step(eval_mdp_greedy)
-        sample_state, sample_obs, _ = create_jax_step(eval_mdp_sample)
-
-        # Initial render
-        pytree_to_warp_struct(greedy_state, viz_greedy)
-        pytree_to_warp_struct(sample_state, viz_sample)
-        wp.synchronize()
-        renderer_greedy.render(viz_greedy)
-        renderer_sample.render(viz_sample)
-
-        for _ in range(config["EVAL_STEPS"]):
-            if not renderer_greedy.is_running() or not renderer_sample.is_running():
-                break
-
-            # Greedy
-            pi, _ = network.apply(params, greedy_obs)
-            action = jnp.argmax(pi.logits, axis=-1)
-            greedy_state, greedy_obs, _, _, _ = greedy_step(greedy_state, action)
-            pytree_to_warp_struct(greedy_state, viz_greedy)
+    if config["no_eval"]:
+        # Training only, no visualization
+        while update_count < num_updates:
+            t0 = time_module.time()
+            for _ in range(min(train_interval, num_updates - update_count)):
+                train_state, env_state, obs, rng, mean_return = train_step(train_state, env_state, obs, rng)
+                update_count += 1
             wp.synchronize()
-            renderer_greedy.render(viz_greedy)
+            print(f"Updates {update_count}/{num_updates}: mean_return={float(mean_return):.2f} ({time_module.time()-t0:.1f}s)")
+    else:
+        # Create eval MDPs
+        eval_mdp_greedy = make(config["env"], num_envs=4)
+        eval_mdp_sample = make(config["env"], num_envs=4)
+        greedy_state, greedy_obs, greedy_step = create_jax_step(eval_mdp_greedy)
+        sample_state, sample_obs, sample_step = create_jax_step(eval_mdp_sample)
 
-            # Sample
-            pi, _ = network.apply(params, sample_obs)
-            eval_rng, action_rng = jax.random.split(eval_rng)
-            action = pi.sample(seed=action_rng)
-            sample_state, sample_obs, _, _, _ = sample_step(sample_state, action)
+        # Renderers
+        renderer_greedy = eval_mdp_greedy.create_renderer("gpu", tile_size=32, grid_cols=2, title="Eval (Greedy)")
+        renderer_sample = eval_mdp_sample.create_renderer("gpu", tile_size=32, grid_cols=2, title="Eval (Sample)")
+        viz_greedy = eval_mdp_greedy.init(eval_mdp_greedy.config)[0]
+        viz_sample = eval_mdp_sample.init(eval_mdp_sample.config)[0]
+
+        while update_count < num_updates and renderer_greedy.is_running() and renderer_sample.is_running():
+            t0 = time_module.time()
+            for _ in range(min(train_interval, num_updates - update_count)):
+                train_state, env_state, obs, rng, mean_return = train_step(train_state, env_state, obs, rng)
+                update_count += 1
+            wp.synchronize()
+            print(f"Updates {update_count}/{num_updates}: mean_return={float(mean_return):.2f} ({time_module.time()-t0:.1f}s)")
+
+            # Eval
+            params = train_state.params
+            eval_rng = jax.random.PRNGKey(update_count)
+            greedy_state, greedy_obs, _ = create_jax_step(eval_mdp_greedy)
+            sample_state, sample_obs, _ = create_jax_step(eval_mdp_sample)
+
+            pytree_to_warp_struct(greedy_state, viz_greedy)
             pytree_to_warp_struct(sample_state, viz_sample)
             wp.synchronize()
+            renderer_greedy.render(viz_greedy)
             renderer_sample.render(viz_sample)
-            time_module.sleep(0.03)
 
-    renderer_greedy.close()
-    renderer_sample.close()
+            for _ in range(config["eval_steps"]):
+                if not renderer_greedy.is_running() or not renderer_sample.is_running():
+                    break
+
+                pi, _ = network.apply(params, greedy_obs)
+                action = jnp.argmax(pi.logits, axis=-1)
+                greedy_state, greedy_obs, _, _, _ = greedy_step(greedy_state, action)
+                pytree_to_warp_struct(greedy_state, viz_greedy)
+                wp.synchronize()
+                renderer_greedy.render(viz_greedy)
+
+                pi, _ = network.apply(params, sample_obs)
+                eval_rng, action_rng = jax.random.split(eval_rng)
+                action = pi.sample(seed=action_rng)
+                sample_state, sample_obs, _, _, _ = sample_step(sample_state, action)
+                pytree_to_warp_struct(sample_state, viz_sample)
+                wp.synchronize()
+                renderer_sample.render(viz_sample)
+                time_module.sleep(0.03)
+
+        renderer_greedy.close()
+        renderer_sample.close()
 
     print(f"\nDone: {update_count} updates in {time_module.time()-t_start:.1f}s")
 
