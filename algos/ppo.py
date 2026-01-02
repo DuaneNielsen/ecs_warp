@@ -233,7 +233,7 @@ DEFAULTS = dict(
     total_timesteps=4.1e5,
     update_epochs=4,
     num_minibatches=4,
-    gamma=0.99,
+    gamma=0.9,
     gae_lambda=0.95,
     clip_eps=0.2,
     ent_coef=0.01,
@@ -341,7 +341,7 @@ if __name__ == "__main__":
             renderer_greedy.render(viz_greedy)
             renderer_sample.render(viz_sample)
 
-            for _ in range(config["eval_steps"]):
+            for step_i in range(config["eval_steps"]):
                 if not renderer_greedy.is_running() or not renderer_sample.is_running():
                     break
 
@@ -356,6 +356,7 @@ if __name__ == "__main__":
                 pytree_to_warp_struct(greedy_state, viz_greedy)
                 wp.synchronize()
                 renderer_greedy.render(viz_greedy)
+                time_module.sleep(0.03)
 
                 pi, _ = network.apply(params, sample_obs)
                 eval_rng, action_rng = jax.random.split(eval_rng)
