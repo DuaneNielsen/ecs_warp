@@ -287,6 +287,7 @@ if __name__ == "__main__":
     train_state, env_state, obs, rng = init_fn(rng)
     update_count = 0
     t_start = time_module.time()
+    all_returns = []
 
     if config["no_eval"]:
         # Training only, no visualization
@@ -295,8 +296,11 @@ if __name__ == "__main__":
             for _ in range(min(train_interval, num_updates - update_count)):
                 train_state, env_state, obs, rng, mean_return = train_step(train_state, env_state, obs, rng)
                 update_count += 1
+                all_returns.append(float(mean_return))
             wp.synchronize()
-            print(f"Updates {update_count}/{num_updates}: mean_return={float(mean_return):.2f} ({time_module.time()-t0:.1f}s)")
+            elapsed = time_module.time() - t0
+            sps = (train_interval * config["num_steps"] * config["num_envs"]) / elapsed
+            print(f"Updates {update_count}/{num_updates}: return={float(mean_return):.2f} ({sps:.0f} sps)")
     else:
         # Create eval MDPs
         eval_mdp_greedy = make(config["env"], num_envs=4)
@@ -315,14 +319,21 @@ if __name__ == "__main__":
             for _ in range(min(train_interval, num_updates - update_count)):
                 train_state, env_state, obs, rng, mean_return = train_step(train_state, env_state, obs, rng)
                 update_count += 1
+                all_returns.append(float(mean_return))
             wp.synchronize()
-            print(f"Updates {update_count}/{num_updates}: mean_return={float(mean_return):.2f} ({time_module.time()-t0:.1f}s)")
+            elapsed = time_module.time() - t0
+            sps = (train_interval * config["num_steps"] * config["num_envs"]) / elapsed
+            print(f"Updates {update_count}/{num_updates}: return={float(mean_return):.2f} ({sps:.0f} sps)")
 
             # Eval
             params = train_state.params
             eval_rng = jax.random.PRNGKey(update_count)
             greedy_state, greedy_obs, _ = create_jax_step(eval_mdp_greedy)
             sample_state, sample_obs, _ = create_jax_step(eval_mdp_sample)
+
+            # Eval stats
+            greedy_rewards, greedy_dones = 0.0, 0
+            sample_rewards, sample_dones = 0.0, 0
 
             pytree_to_warp_struct(greedy_state, viz_greedy)
             pytree_to_warp_struct(sample_state, viz_sample)
@@ -336,7 +347,9 @@ if __name__ == "__main__":
 
                 pi, _ = network.apply(params, greedy_obs)
                 action = jnp.argmax(pi.logits, axis=-1)
-                greedy_state, greedy_obs, _, _, _ = greedy_step(greedy_state, action)
+                greedy_state, greedy_obs, g_reward, g_done, _ = greedy_step(greedy_state, action)
+                greedy_rewards += float(g_reward.sum())
+                greedy_dones += int(g_done.sum())
                 pytree_to_warp_struct(greedy_state, viz_greedy)
                 wp.synchronize()
                 renderer_greedy.render(viz_greedy)
@@ -344,11 +357,18 @@ if __name__ == "__main__":
                 pi, _ = network.apply(params, sample_obs)
                 eval_rng, action_rng = jax.random.split(eval_rng)
                 action = pi.sample(seed=action_rng)
-                sample_state, sample_obs, _, _, _ = sample_step(sample_state, action)
+                sample_state, sample_obs, s_reward, s_done, _ = sample_step(sample_state, action)
+                sample_rewards += float(s_reward.sum())
+                sample_dones += int(s_done.sum())
                 pytree_to_warp_struct(sample_state, viz_sample)
                 wp.synchronize()
                 renderer_sample.render(viz_sample)
                 time_module.sleep(0.03)
+
+            # Print eval summary
+            g_avg = greedy_rewards / max(1, greedy_dones)
+            s_avg = sample_rewards / max(1, sample_dones)
+            print(f"  Eval: greedy={greedy_dones} eps, {g_avg:.2f} avg | sample={sample_dones} eps, {s_avg:.2f} avg")
 
         renderer_greedy.close()
         renderer_sample.close()
