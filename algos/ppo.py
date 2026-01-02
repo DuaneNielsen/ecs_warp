@@ -332,8 +332,8 @@ if __name__ == "__main__":
             sample_state, sample_obs, _ = create_jax_step(eval_mdp_sample)
 
             # Eval stats
-            greedy_rewards, greedy_dones = 0.0, 0
-            sample_rewards, sample_dones = 0.0, 0
+            greedy_rewards, greedy_dones, greedy_lengths = 0.0, 0, 0
+            sample_rewards, sample_dones, sample_lengths = 0.0, 0, 0
 
             pytree_to_warp_struct(greedy_state, viz_greedy)
             pytree_to_warp_struct(sample_state, viz_sample)
@@ -349,7 +349,10 @@ if __name__ == "__main__":
                 action = jnp.argmax(pi.logits, axis=-1)
                 greedy_state, greedy_obs, g_reward, g_done, _ = greedy_step(greedy_state, action)
                 greedy_rewards += float(g_reward.sum())
-                greedy_dones += int(g_done.sum())
+                n_done = int(g_done.sum())
+                if n_done > 0:
+                    greedy_lengths += int((greedy_state["returned_episode_length"] * g_done).sum())
+                greedy_dones += n_done
                 pytree_to_warp_struct(greedy_state, viz_greedy)
                 wp.synchronize()
                 renderer_greedy.render(viz_greedy)
@@ -359,16 +362,21 @@ if __name__ == "__main__":
                 action = pi.sample(seed=action_rng)
                 sample_state, sample_obs, s_reward, s_done, _ = sample_step(sample_state, action)
                 sample_rewards += float(s_reward.sum())
-                sample_dones += int(s_done.sum())
+                n_done = int(s_done.sum())
+                if n_done > 0:
+                    sample_lengths += int((sample_state["returned_episode_length"] * s_done).sum())
+                sample_dones += n_done
                 pytree_to_warp_struct(sample_state, viz_sample)
                 wp.synchronize()
                 renderer_sample.render(viz_sample)
                 time_module.sleep(0.03)
 
             # Print eval summary
-            g_avg = greedy_rewards / max(1, greedy_dones)
-            s_avg = sample_rewards / max(1, sample_dones)
-            print(f"  Eval: greedy={greedy_dones} eps, {g_avg:.2f} avg | sample={sample_dones} eps, {s_avg:.2f} avg")
+            g_avg_r = greedy_rewards / max(1, greedy_dones)
+            s_avg_r = sample_rewards / max(1, sample_dones)
+            g_avg_l = greedy_lengths / max(1, greedy_dones)
+            s_avg_l = sample_lengths / max(1, sample_dones)
+            print(f"  Eval: greedy={greedy_dones} eps, r={g_avg_r:.2f}, len={g_avg_l:.1f} | sample={sample_dones} eps, r={s_avg_r:.2f}, len={s_avg_l:.1f}")
 
         renderer_greedy.close()
         renderer_sample.close()
