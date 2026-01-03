@@ -240,7 +240,7 @@ DEFAULTS = dict(
     vf_coef=0.5,
     max_grad_norm=0.5,
     activation="tanh",
-    env="gridworld-tmaze-v0",
+    env="gridworld-tmaze-lava-v0",
     anneal_lr=True,
     train_interval=10,
     eval_steps=200,
@@ -288,6 +288,8 @@ if __name__ == "__main__":
     update_count = 0
     t_start = time_module.time()
     all_returns = []
+    train_ema = None  # Exponential moving average of training returns
+    ema_alpha = 0.1   # EMA smoothing factor
 
     if config["no_eval"]:
         # Training only, no visualization
@@ -297,10 +299,15 @@ if __name__ == "__main__":
                 train_state, env_state, obs, rng, mean_return = train_step(train_state, env_state, obs, rng)
                 update_count += 1
                 all_returns.append(float(mean_return))
+                # Update EMA
+                if train_ema is None:
+                    train_ema = float(mean_return)
+                else:
+                    train_ema = ema_alpha * float(mean_return) + (1 - ema_alpha) * train_ema
             wp.synchronize()
             elapsed = time_module.time() - t0
             sps = (train_interval * config["num_steps"] * config["num_envs"]) / elapsed
-            print(f"Updates {update_count}/{num_updates}: return={float(mean_return):.2f} ({sps:.0f} sps)")
+            print(f"Updates {update_count}/{num_updates}: ema={train_ema:.2f} ({sps:.0f} sps)")
     else:
         # Create eval MDPs
         eval_mdp_greedy = make(config["env"], num_envs=4)
@@ -320,10 +327,15 @@ if __name__ == "__main__":
                 train_state, env_state, obs, rng, mean_return = train_step(train_state, env_state, obs, rng)
                 update_count += 1
                 all_returns.append(float(mean_return))
+                # Update EMA
+                if train_ema is None:
+                    train_ema = float(mean_return)
+                else:
+                    train_ema = ema_alpha * float(mean_return) + (1 - ema_alpha) * train_ema
             wp.synchronize()
             elapsed = time_module.time() - t0
             sps = (train_interval * config["num_steps"] * config["num_envs"]) / elapsed
-            print(f"Updates {update_count}/{num_updates}: return={float(mean_return):.2f} ({sps:.0f} sps)")
+            print(f"Updates {update_count}/{num_updates}: ema={train_ema:.2f} ({sps:.0f} sps)")
 
             # Eval
             params = train_state.params
@@ -331,9 +343,9 @@ if __name__ == "__main__":
             greedy_state, greedy_obs, _ = create_jax_step(eval_mdp_greedy)
             sample_state, sample_obs, _ = create_jax_step(eval_mdp_sample)
 
-            # Eval stats
-            greedy_rewards, greedy_dones, greedy_lengths = 0.0, 0, 0
-            sample_rewards, sample_dones, sample_lengths = 0.0, 0, 0
+            # Eval stats - track episode returns for completed episodes
+            greedy_returns, greedy_dones, greedy_lengths = 0.0, 0, 0
+            sample_returns, sample_dones, sample_lengths = 0.0, 0, 0
 
             pytree_to_warp_struct(greedy_state, viz_greedy)
             pytree_to_warp_struct(sample_state, viz_sample)
@@ -347,10 +359,11 @@ if __name__ == "__main__":
 
                 pi, _ = network.apply(params, greedy_obs)
                 action = jnp.argmax(pi.logits, axis=-1)
-                greedy_state, greedy_obs, g_reward, g_done, _ = greedy_step(greedy_state, action)
-                greedy_rewards += float(g_reward.sum())
+                greedy_state, greedy_obs, g_reward, g_done, g_ep_return = greedy_step(greedy_state, action)
                 n_done = int(g_done.sum())
                 if n_done > 0:
+                    # Sum episode returns only for completed episodes
+                    greedy_returns += float((g_ep_return * g_done).sum())
                     greedy_lengths += int((greedy_state["returned_episode_length"] * g_done).sum())
                 greedy_dones += n_done
                 pytree_to_warp_struct(greedy_state, viz_greedy)
@@ -361,10 +374,11 @@ if __name__ == "__main__":
                 pi, _ = network.apply(params, sample_obs)
                 eval_rng, action_rng = jax.random.split(eval_rng)
                 action = pi.sample(seed=action_rng)
-                sample_state, sample_obs, s_reward, s_done, _ = sample_step(sample_state, action)
-                sample_rewards += float(s_reward.sum())
+                sample_state, sample_obs, s_reward, s_done, s_ep_return = sample_step(sample_state, action)
                 n_done = int(s_done.sum())
                 if n_done > 0:
+                    # Sum episode returns only for completed episodes
+                    sample_returns += float((s_ep_return * s_done).sum())
                     sample_lengths += int((sample_state["returned_episode_length"] * s_done).sum())
                 sample_dones += n_done
                 pytree_to_warp_struct(sample_state, viz_sample)
@@ -372,9 +386,9 @@ if __name__ == "__main__":
                 renderer_sample.render(viz_sample)
                 time_module.sleep(0.03)
 
-            # Print eval summary
-            g_avg_r = greedy_rewards / max(1, greedy_dones)
-            s_avg_r = sample_rewards / max(1, sample_dones)
+            # Print eval summary - mean return per completed episode
+            g_avg_r = greedy_returns / max(1, greedy_dones)
+            s_avg_r = sample_returns / max(1, sample_dones)
             g_avg_l = greedy_lengths / max(1, greedy_dones)
             s_avg_l = sample_lengths / max(1, sample_dones)
             print(f"  Eval: greedy={greedy_dones} eps, r={g_avg_r:.2f}, len={g_avg_l:.1f} | sample={sample_dones} eps, r={s_avg_r:.2f}, len={s_avg_l:.1f}")

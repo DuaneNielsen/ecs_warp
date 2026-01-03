@@ -184,14 +184,29 @@ register_level("delayed_goal", [
 ], goals=[(10, 1)], spawn=(5, 1))
 
 # T-maze: lava left, goal right
-# Agent spawns at bottom of stem, must choose left (death) or right (goal)
+# Agent spawns partway up stem, must choose left (death) or right (goal)
 register_level("t_maze", [
     [L, _, _, _, _, _, _],  # top bar: lava left, goal at (6,4)
     [W, W, _, _, _, W, W],  # stem with walls
     [W, W, _, _, _, W, W],
     [W, W, _, _, _, W, W],
     [W, W, _, _, _, W, W],
-], goals=[(6, 4)], spawn=(3, 0))
+], goals=[(6, 4)], spawn=(3, 2))
+
+# 10x10 T-maze with lava hazards
+# Wide stem, left branch has scattered lava leading to lava pit, right branch has goal
+register_level("t_maze_lava", [
+    [L, L, _, L, _, _, _, _, _, _],  # top bar: lava pit at far left, goal at far right
+    [L, L, _, _, L, _, _, _, _, _],  # scattered lava in left path
+    [W, W, W, _, _, _, _, _, W, W],  # T intersection
+    [W, W, W, _, L, _, _, _, W, W],  # lava in stem
+    [W, W, W, _, _, _, L, _, W, W],
+    [W, W, W, L, _, _, _, _, W, W],
+    [W, W, W, _, _, L, _, _, W, W],
+    [W, W, W, _, _, _, _, L, W, W],
+    [W, W, W, _, L, _, _, _, W, W],
+    [W, W, W, _, _, _, _, _, W, W],  # bottom: spawn here
+], goals=[(9, 9)], spawn=(4, 3))
 
 # fmt: on
 
