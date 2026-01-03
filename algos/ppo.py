@@ -359,11 +359,11 @@ if __name__ == "__main__":
 
                 pi, _ = network.apply(params, greedy_obs)
                 action = jnp.argmax(pi.logits, axis=-1)
-                greedy_state, greedy_obs, g_reward, g_done, g_ep_return = greedy_step(greedy_state, action)
+                greedy_state, greedy_obs, g_reward, g_done, _ = greedy_step(greedy_state, action)
                 n_done = int(g_done.sum())
                 if n_done > 0:
-                    # Sum episode returns only for completed episodes
-                    greedy_returns += float((g_ep_return * g_done).sum())
+                    # Use state's returned_episode stats for completed episodes
+                    greedy_returns += float((greedy_state["returned_episode_return"] * g_done).sum())
                     greedy_lengths += int((greedy_state["returned_episode_length"] * g_done).sum())
                 greedy_dones += n_done
                 pytree_to_warp_struct(greedy_state, viz_greedy)
@@ -374,11 +374,11 @@ if __name__ == "__main__":
                 pi, _ = network.apply(params, sample_obs)
                 eval_rng, action_rng = jax.random.split(eval_rng)
                 action = pi.sample(seed=action_rng)
-                sample_state, sample_obs, s_reward, s_done, s_ep_return = sample_step(sample_state, action)
+                sample_state, sample_obs, s_reward, s_done, _ = sample_step(sample_state, action)
                 n_done = int(s_done.sum())
                 if n_done > 0:
-                    # Sum episode returns only for completed episodes
-                    sample_returns += float((s_ep_return * s_done).sum())
+                    # Use state's returned_episode stats for completed episodes
+                    sample_returns += float((sample_state["returned_episode_return"] * s_done).sum())
                     sample_lengths += int((sample_state["returned_episode_length"] * s_done).sum())
                 sample_dones += n_done
                 pytree_to_warp_struct(sample_state, viz_sample)
