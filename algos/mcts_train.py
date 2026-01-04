@@ -1,0 +1,616 @@
+"""MCTS Training for Warp MDPs.
+
+AlphaZero-style training using MCTX library.
+Based on reference implementations from mctx_bench and gygax.
+"""
+import os
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+os.environ["XLA_FLAGS"] = os.environ.get("XLA_FLAGS", "") + " --xla_gpu_enable_command_buffer="
+os.environ["TF_CPP_MIN_LOG_LEVEL"] = "2"
+
+import jax
+import jax.numpy as jnp
+import flax.linen as nn
+import numpy as np
+import mctx
+import optax
+import warp as wp
+from flax.linen.initializers import constant, orthogonal
+from typing import NamedTuple, Callable
+import time
+import pickle
+
+from registry import make
+from core.jax_wrapper import create_jax_step
+
+
+# =============================================================================
+# Network Architecture
+# =============================================================================
+
+class PolicyValueNet(nn.Module):
+    """Simple policy-value network for MCTS."""
+    action_dim: int
+    hidden_dim: int = 64
+
+    @nn.compact
+    def __call__(self, x):
+        x = nn.Dense(self.hidden_dim, kernel_init=orthogonal(np.sqrt(2)), bias_init=constant(0.0))(x)
+        x = nn.tanh(x)
+        x = nn.Dense(self.hidden_dim, kernel_init=orthogonal(np.sqrt(2)), bias_init=constant(0.0))(x)
+        x = nn.tanh(x)
+
+        # Policy head
+        logits = nn.Dense(self.action_dim, kernel_init=orthogonal(0.01), bias_init=constant(0.0))(x)
+
+        # Value head
+        value = nn.Dense(1, kernel_init=orthogonal(1.0), bias_init=constant(0.0))(x)
+        value = jnp.squeeze(value, axis=-1)
+
+        return logits, value
+
+
+# =============================================================================
+# Self-Play Data Structures
+# =============================================================================
+
+class SelfplayOutput(NamedTuple):
+    """Data collected during self-play."""
+    obs: jnp.ndarray           # (max_steps, batch, obs_dim)
+    action_weights: jnp.ndarray # (max_steps, batch, num_actions)
+    reward: jnp.ndarray        # (max_steps, batch)
+    terminated: jnp.ndarray    # (max_steps, batch)
+    discount: jnp.ndarray      # (max_steps, batch)
+
+
+class Sample(NamedTuple):
+    """Training sample with computed targets."""
+    obs: jnp.ndarray           # (max_steps, batch, obs_dim)
+    policy_tgt: jnp.ndarray    # (max_steps, batch, num_actions)
+    value_tgt: jnp.ndarray     # (max_steps, batch)
+    mask: jnp.ndarray          # (max_steps, batch) - valid value targets
+
+
+# =============================================================================
+# MCTS Components
+# =============================================================================
+
+def make_recurrent_fn(env_step, network):
+    """Create MCTX recurrent function for tree search.
+
+    Args:
+        env_step: JAX step function from create_jax_step
+        network: Flax neural network module
+
+    Returns:
+        recurrent_fn compatible with MCTX
+    """
+    def recurrent_fn(params, rng, action, embedding):
+        """MCTX recurrent function - steps the environment."""
+        state = embedding
+
+        # Step the environment
+        new_state, obs, reward, done, _, action_mask = env_step(state, action)
+
+        # Get policy/value for new state
+        logits, value = network.apply(params, obs)
+
+        # Logit normalization
+        logits = logits - jnp.max(logits, axis=-1, keepdims=True)
+
+        # Invalid action masking
+        legal_mask = action_mask.astype(jnp.bool_)
+        logits = jnp.where(legal_mask, logits, jnp.finfo(logits.dtype).min)
+
+        # Terminal value handling
+        value = jnp.where(done > 0.5, 0.0, value)
+
+        # Discount: 0 for terminal, 1 for continuing
+        discount = 1.0 - done
+
+        recurrent_output = mctx.RecurrentFnOutput(
+            reward=reward,
+            discount=discount,
+            prior_logits=logits,
+            value=value,
+        )
+
+        return recurrent_output, new_state
+
+    return recurrent_fn
+
+
+# =============================================================================
+# Auto-Reset Wrapper
+# =============================================================================
+
+def make_auto_reset(mdp):
+    """Create an auto-resetting step function.
+
+    On termination, automatically resets to initial state.
+
+    Args:
+        mdp: MDPSpec from registry
+
+    Returns:
+        (initial_state, initial_obs, initial_action_mask, auto_reset_step)
+    """
+    initial_state, initial_obs, initial_action_mask, env_step = create_jax_step(mdp)
+
+    def auto_reset_step(state, action):
+        """Step with auto-reset on termination."""
+        new_state, obs, reward, done, returned_returns, action_mask = env_step(state, action)
+
+        # The MDP already handles auto-reset internally via reset_f(done, state, config)
+        # So we just need to return the new state directly
+        return new_state, obs, reward, done, returned_returns, action_mask
+
+    return initial_state, initial_obs, initial_action_mask, auto_reset_step
+
+
+# =============================================================================
+# Self-Play
+# =============================================================================
+
+def make_selfplay(mdp, network, num_simulations=32, max_steps=100):
+    """Create self-play function for trajectory collection.
+
+    Args:
+        mdp: MDPSpec from registry
+        network: Flax neural network module
+        num_simulations: MCTS simulations per step
+        max_steps: Maximum steps per trajectory
+
+    Returns:
+        selfplay_fn(params, rng) -> SelfplayOutput
+    """
+    initial_state, initial_obs, initial_action_mask, env_step = make_auto_reset(mdp)
+    recurrent_fn = make_recurrent_fn(env_step, network)
+
+    def selfplay(params, rng):
+        """Generate self-play trajectories.
+
+        Args:
+            params: Network parameters
+            rng: JAX random key
+
+        Returns:
+            SelfplayOutput with trajectory data
+        """
+        def step_fn(carry, rng_step):
+            """Single self-play step."""
+            state, obs, action_mask = carry
+            rng_search, rng_action = jax.random.split(rng_step)
+
+            # Get root policy/value from network
+            logits, value = network.apply(params, obs)
+
+            # Normalize and mask root logits
+            logits = logits - jnp.max(logits, axis=-1, keepdims=True)
+            legal_mask = action_mask.astype(jnp.bool_)
+            logits = jnp.where(legal_mask, logits, jnp.finfo(logits.dtype).min)
+
+            # Create root node
+            root = mctx.RootFnOutput(
+                prior_logits=logits,
+                value=value,
+                embedding=state,
+            )
+
+            # Run Gumbel MuZero MCTS
+            policy_output = mctx.gumbel_muzero_policy(
+                params=params,
+                rng_key=rng_search,
+                root=root,
+                recurrent_fn=recurrent_fn,
+                num_simulations=num_simulations,
+                max_depth=50,
+                invalid_actions=~legal_mask,
+                qtransform=mctx.qtransform_completed_by_mix_value,
+                gumbel_scale=1.0,
+            )
+
+            # Sample action from action_weights
+            action = jax.random.categorical(rng_action, jnp.log(policy_output.action_weights + 1e-8), axis=-1)
+
+            # Step environment
+            new_state, new_obs, reward, done, _, new_action_mask = env_step(state, action)
+
+            # Compute discount
+            discount = 1.0 - done
+
+            # Output for this step
+            step_output = SelfplayOutput(
+                obs=obs,
+                action_weights=policy_output.action_weights,
+                reward=reward,
+                terminated=done,
+                discount=discount,
+            )
+
+            return (new_state, new_obs, new_action_mask), step_output
+
+        # Initialize with fresh state
+        rng, init_rng = jax.random.split(rng)
+        # Use the initial state/obs from make_auto_reset
+        state = initial_state
+        obs = initial_obs
+        action_mask = initial_action_mask
+
+        # Generate trajectory with jax.lax.scan
+        rng_steps = jax.random.split(rng, max_steps)
+        _, trajectory = jax.lax.scan(step_fn, (state, obs, action_mask), rng_steps)
+
+        return trajectory
+
+    return selfplay
+
+
+# =============================================================================
+# Value Target Computation (Phase 4)
+# =============================================================================
+
+def compute_value_targets(data: SelfplayOutput, max_steps: int) -> Sample:
+    """Compute TD value targets with backward scan.
+
+    Args:
+        data: SelfplayOutput from self-play
+        max_steps: Length of trajectory
+
+    Returns:
+        Sample with computed value targets and validity mask
+    """
+    batch_size = data.reward.shape[1]
+
+    # Mask for valid value targets (before first termination from end)
+    # If episode truncated, we don't have valid value target
+    value_mask = jnp.cumsum(data.terminated[::-1, :], axis=0)[::-1, :] >= 1
+
+    # Compute value target with backward scan
+    # v_t = r_t + discount_t * v_{t+1}
+    def body_fn(carry, i):
+        ix = max_steps - i - 1
+        v = data.reward[ix] + data.discount[ix] * carry
+        return v, v
+
+    _, value_tgt = jax.lax.scan(
+        body_fn,
+        jnp.zeros(batch_size),
+        jnp.arange(max_steps),
+    )
+    value_tgt = value_tgt[::-1, :]  # Reverse to get correct order
+
+    return Sample(
+        obs=data.obs,
+        policy_tgt=data.action_weights,
+        value_tgt=value_tgt,
+        mask=value_mask.astype(jnp.float32),
+    )
+
+
+# =============================================================================
+# Training (Phase 5)
+# =============================================================================
+
+def make_loss_fn(network):
+    """Create loss function for training.
+
+    Args:
+        network: Flax neural network module
+
+    Returns:
+        loss_fn(params, samples) -> (loss, metrics)
+    """
+    def loss_fn(params, samples: Sample):
+        """Compute policy and value loss."""
+        # Get network outputs
+        logits, value = network.apply(params, samples.obs)
+
+        # Policy loss: cross-entropy with MCTS action_weights
+        policy_loss = optax.softmax_cross_entropy(logits, samples.policy_tgt)
+        policy_loss = jnp.mean(policy_loss)
+
+        # Value loss: L2 with TD returns, masked for truncated episodes
+        value_loss = optax.l2_loss(value, samples.value_tgt)
+        value_loss = jnp.mean(value_loss * samples.mask)
+
+        total_loss = policy_loss + value_loss
+
+        metrics = {
+            'policy_loss': policy_loss,
+            'value_loss': value_loss,
+            'total_loss': total_loss,
+        }
+
+        return total_loss, metrics
+
+    return loss_fn
+
+
+def make_train_step(network, optimizer):
+    """Create training step function.
+
+    Args:
+        network: Flax neural network module
+        optimizer: Optax optimizer
+
+    Returns:
+        train_step(params, opt_state, samples) -> (params, opt_state, metrics)
+    """
+    loss_fn = make_loss_fn(network)
+
+    @jax.jit
+    def train_step(params, opt_state, samples):
+        """Single training step."""
+        (loss, metrics), grads = jax.value_and_grad(loss_fn, has_aux=True)(params, samples)
+        updates, opt_state = optimizer.update(grads, opt_state, params)
+        params = optax.apply_updates(params, updates)
+        return params, opt_state, metrics
+
+    return train_step
+
+
+# =============================================================================
+# Evaluation (Phase 6)
+# =============================================================================
+
+def make_evaluate(mdp, network, num_simulations=32, max_steps=100):
+    """Create evaluation function.
+
+    Args:
+        mdp: MDPSpec from registry
+        network: Flax neural network module
+        num_simulations: MCTS simulations per step
+        max_steps: Maximum steps per episode
+
+    Returns:
+        evaluate_fn(params, rng) -> metrics_dict
+    """
+    initial_state, initial_obs, initial_action_mask, env_step = create_jax_step(mdp)
+    recurrent_fn = make_recurrent_fn(env_step, network)
+
+    def evaluate(params, rng):
+        """Evaluate policy without exploration."""
+        def step_fn(carry, rng_step):
+            state, obs, action_mask, total_reward, done_flag = carry
+
+            # Skip if already done
+            # (we still step to keep shapes consistent, but results are ignored)
+
+            # Get root policy/value
+            logits, value = network.apply(params, obs)
+            logits = logits - jnp.max(logits, axis=-1, keepdims=True)
+            legal_mask = action_mask.astype(jnp.bool_)
+            logits = jnp.where(legal_mask, logits, jnp.finfo(logits.dtype).min)
+
+            root = mctx.RootFnOutput(
+                prior_logits=logits,
+                value=value,
+                embedding=state,
+            )
+
+            # Run MCTS (use standard muzero for evaluation, more deterministic)
+            policy_output = mctx.muzero_policy(
+                params=params,
+                rng_key=rng_step,
+                root=root,
+                recurrent_fn=recurrent_fn,
+                num_simulations=num_simulations,
+                max_depth=50,
+                invalid_actions=~legal_mask,
+            )
+
+            # Take argmax action (deterministic)
+            action = policy_output.action
+
+            # Step environment
+            new_state, new_obs, reward, done, _, new_action_mask = env_step(state, action)
+
+            # Update reward only if not already done
+            new_reward = total_reward + reward * (1.0 - done_flag)
+            new_done_flag = jnp.maximum(done_flag, done)
+
+            return (new_state, new_obs, new_action_mask, new_reward, new_done_flag), done
+
+        # Run evaluation
+        rng_steps = jax.random.split(rng, max_steps)
+        batch_size = initial_obs.shape[0]
+        initial_carry = (
+            initial_state,
+            initial_obs,
+            initial_action_mask,
+            jnp.zeros(batch_size),  # total_reward
+            jnp.zeros(batch_size),  # done_flag
+        )
+
+        (_, _, _, total_rewards, _), dones = jax.lax.scan(
+            step_fn, initial_carry, rng_steps
+        )
+
+        # Compute metrics
+        success_rate = (total_rewards > 0).mean()
+        avg_reward = total_rewards.mean()
+        episode_done = dones.sum(axis=0) > 0  # Did any step terminate?
+        completion_rate = episode_done.mean()
+
+        return {
+            'success_rate': success_rate,
+            'avg_reward': avg_reward,
+            'completion_rate': completion_rate,
+        }
+
+    return jax.jit(evaluate)
+
+
+# =============================================================================
+# Main Training Loop
+# =============================================================================
+
+def train(
+    env_id: str = "gridworld-tmaze-v0",
+    num_envs: int = 64,
+    num_simulations: int = 32,
+    max_steps: int = 50,
+    max_iters: int = 100,
+    learning_rate: float = 1e-3,
+    eval_interval: int = 10,
+    seed: int = 0,
+    save_path: str = None,
+):
+    """Main training loop.
+
+    Args:
+        env_id: Environment ID from registry
+        num_envs: Number of parallel environments
+        num_simulations: MCTS simulations per step
+        max_steps: Maximum steps per trajectory
+        max_iters: Number of training iterations
+        learning_rate: Adam learning rate
+        eval_interval: Evaluate every N iterations
+        seed: Random seed
+        save_path: Path to save model checkpoints
+    """
+    print(f"MCTS Training: {env_id}")
+    print(f"  num_envs={num_envs}, num_simulations={num_simulations}, max_steps={max_steps}")
+    print(f"  max_iters={max_iters}, learning_rate={learning_rate}")
+
+    # Initialize
+    wp.init()
+    rng = jax.random.PRNGKey(seed)
+
+    # Create environment
+    mdp = make(env_id, num_envs=num_envs)
+    num_actions = mdp.action_spec.n
+    obs_dim = mdp.obs_type.spec.size
+
+    # Create network
+    network = PolicyValueNet(action_dim=num_actions)
+    rng, init_rng = jax.random.split(rng)
+    dummy_obs = jnp.zeros((num_envs, obs_dim))
+    params = network.init(init_rng, dummy_obs)
+
+    # Create optimizer
+    optimizer = optax.adam(learning_rate)
+    opt_state = optimizer.init(params)
+
+    # Create training functions
+    selfplay_fn = make_selfplay(mdp, network, num_simulations, max_steps)
+    selfplay_jit = jax.jit(selfplay_fn)
+    train_step = make_train_step(network, optimizer)
+    evaluate_fn = make_evaluate(mdp, network, num_simulations, max_steps)
+
+    # JIT compile
+    print("\nCompiling...")
+    t0 = time.time()
+    rng, compile_rng = jax.random.split(rng)
+    _ = selfplay_jit(params, compile_rng)
+    print(f"  Selfplay compilation: {time.time() - t0:.2f}s")
+
+    t0 = time.time()
+    rng, eval_rng = jax.random.split(rng)
+    _ = evaluate_fn(params, eval_rng)
+    print(f"  Evaluate compilation: {time.time() - t0:.2f}s")
+
+    # Training loop
+    print(f"\nTraining for {max_iters} iterations...")
+    for iteration in range(max_iters):
+        iter_start = time.time()
+
+        # Self-play
+        rng, selfplay_rng = jax.random.split(rng)
+        data = selfplay_jit(params, selfplay_rng)
+
+        # Compute value targets
+        samples = compute_value_targets(data, max_steps)
+
+        # Train on samples (one gradient step per iteration for simplicity)
+        # Reshape for training: (max_steps * num_envs, ...)
+        flat_samples = jax.tree_util.tree_map(
+            lambda x: x.reshape((-1,) + x.shape[2:]) if x.ndim > 2 else x.reshape(-1),
+            samples
+        )
+
+        params, opt_state, metrics = train_step(params, opt_state, flat_samples)
+
+        iter_time = time.time() - iter_start
+
+        # Logging
+        if iteration % eval_interval == 0:
+            rng, eval_rng = jax.random.split(rng)
+            eval_metrics = evaluate_fn(params, eval_rng)
+
+            print(f"Iter {iteration:4d} | "
+                  f"policy_loss={metrics['policy_loss']:.4f} "
+                  f"value_loss={metrics['value_loss']:.4f} | "
+                  f"success={eval_metrics['success_rate']:.2%} "
+                  f"reward={eval_metrics['avg_reward']:.3f} | "
+                  f"{iter_time:.2f}s")
+
+            # Save checkpoint
+            if save_path:
+                ckpt = {
+                    'params': params,
+                    'opt_state': opt_state,
+                    'iteration': iteration,
+                    'config': {
+                        'env_id': env_id,
+                        'num_envs': num_envs,
+                        'num_simulations': num_simulations,
+                        'max_steps': max_steps,
+                    }
+                }
+                with open(f"{save_path}_iter{iteration:04d}.pkl", 'wb') as f:
+                    pickle.dump(ckpt, f)
+
+    print("\nTraining complete!")
+
+    # Final evaluation
+    rng, eval_rng = jax.random.split(rng)
+    eval_metrics = evaluate_fn(params, eval_rng)
+    print(f"Final: success={eval_metrics['success_rate']:.2%} reward={eval_metrics['avg_reward']:.3f}")
+
+    return params
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="MCTS Training for Warp MDPs")
+    parser.add_argument("--env", type=str, default="gridworld-tmaze-v0",
+                        help="Environment ID from registry")
+    parser.add_argument("--num-envs", type=int, default=64,
+                        help="Number of parallel environments")
+    parser.add_argument("--num-simulations", type=int, default=32,
+                        help="MCTS simulations per step")
+    parser.add_argument("--max-steps", type=int, default=50,
+                        help="Maximum steps per trajectory")
+    parser.add_argument("--max-iters", type=int, default=100,
+                        help="Number of training iterations")
+    parser.add_argument("--learning-rate", type=float, default=1e-3,
+                        help="Adam learning rate")
+    parser.add_argument("--eval-interval", type=int, default=10,
+                        help="Evaluate every N iterations")
+    parser.add_argument("--seed", type=int, default=0,
+                        help="Random seed")
+    parser.add_argument("--save-path", type=str, default=None,
+                        help="Path to save checkpoints")
+    args = parser.parse_args()
+
+    train(
+        env_id=args.env,
+        num_envs=args.num_envs,
+        num_simulations=args.num_simulations,
+        max_steps=args.max_steps,
+        max_iters=args.max_iters,
+        learning_rate=args.learning_rate,
+        eval_interval=args.eval_interval,
+        seed=args.seed,
+        save_path=args.save_path,
+    )
+
+    wp.synchronize()
+    jax.clear_caches()
+    os._exit(0)

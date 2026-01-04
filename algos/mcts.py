@@ -68,24 +68,25 @@ class MaxEntropyNetwork(nn.Module):
         return logits, value
 
 
-def make_mcts_policy(mdp, network, num_simulations=32):
+def make_mcts_policy(mdp, network, num_simulations=32, use_gumbel=False):
     """Create an MCTS policy function for a Warp MDP.
 
     Args:
         mdp: MDPSpec from registry
         network: PolicyValueNet instance
         num_simulations: Number of MCTS simulations per action
+        use_gumbel: If True, use gumbel_muzero_policy (better exploration)
 
     Returns:
         (init_fn, policy_fn) where:
         - init_fn(rng) -> params
-        - policy_fn(params, rng, state, obs) -> (action, policy_output)
+        - policy_fn(params, rng, state, obs, action_mask) -> (action, policy_output)
     """
     num_actions = mdp.action_spec.n
     obs_dim = mdp.obs_type.spec.size
 
-    # Create step function
-    _, _, env_step = create_jax_step(mdp)
+    # Create step function (now returns action_mask)
+    _, _, _, env_step = create_jax_step(mdp)
 
     def init_fn(rng):
         """Initialize network parameters."""
@@ -106,11 +107,22 @@ def make_mcts_policy(mdp, network, num_simulations=32):
         """
         state = embedding
 
-        # Step the environment
-        new_state, obs, reward, done, _ = env_step(state, action)
+        # Step the environment (now returns action_mask)
+        new_state, obs, reward, done, _, action_mask = env_step(state, action)
 
         # Get policy/value for new state
         logits, value = network.apply(params, obs)
+
+        # Phase 1 fixes:
+        # 1. Logit normalization - prevent numerical issues
+        logits = logits - jnp.max(logits, axis=-1, keepdims=True)
+
+        # 2. Invalid action masking - mask illegal actions
+        legal_mask = action_mask.astype(jnp.bool_)
+        logits = jnp.where(legal_mask, logits, jnp.finfo(logits.dtype).min)
+
+        # 3. Terminal value handling - terminal states have no future value
+        value = jnp.where(done > 0.5, 0.0, value)
 
         # Discount is (1 - done) for continuing, 0 for terminal
         discount = 1.0 - done
@@ -124,7 +136,7 @@ def make_mcts_policy(mdp, network, num_simulations=32):
 
         return recurrent_output, new_state
 
-    def policy_fn(params, rng, state, obs):
+    def policy_fn(params, rng, state, obs, action_mask):
         """Run MCTS and return action.
 
         Args:
@@ -132,12 +144,20 @@ def make_mcts_policy(mdp, network, num_simulations=32):
             rng: JAX random key
             state: MDP state pytree (batch dimension required)
             obs: Observations (batch_size, obs_dim)
+            action_mask: Legal action mask (batch_size, num_actions)
 
         Returns:
             (action, policy_output) where action is (batch_size,)
         """
+        rng, action_rng = jax.random.split(rng)
+
         # Get root policy/value from network
         prior_logits, value = network.apply(params, obs)
+
+        # Normalize and mask root logits
+        prior_logits = prior_logits - jnp.max(prior_logits, axis=-1, keepdims=True)
+        legal_mask = action_mask.astype(jnp.bool_)
+        prior_logits = jnp.where(legal_mask, prior_logits, jnp.finfo(prior_logits.dtype).min)
 
         # Create root node
         root = mctx.RootFnOutput(
@@ -146,22 +166,41 @@ def make_mcts_policy(mdp, network, num_simulations=32):
             embedding=state,
         )
 
-        # Run MCTS
-        policy_output = mctx.muzero_policy(
-            params=params,
-            rng_key=rng,
-            root=root,
-            recurrent_fn=recurrent_fn,
-            num_simulations=num_simulations,
-            max_depth=50,
-        )
+        # Run MCTS with invalid action masking
+        if use_gumbel:
+            # Gumbel MuZero - better exploration, returns action_weights for sampling
+            policy_output = mctx.gumbel_muzero_policy(
+                params=params,
+                rng_key=rng,
+                root=root,
+                recurrent_fn=recurrent_fn,
+                num_simulations=num_simulations,
+                max_depth=50,
+                invalid_actions=~legal_mask,
+                qtransform=mctx.qtransform_completed_by_mix_value,
+                gumbel_scale=1.0,
+            )
+            # Sample action from action_weights instead of using argmax
+            action = jax.random.categorical(action_rng, jnp.log(policy_output.action_weights + 1e-8), axis=-1)
+        else:
+            # Standard MuZero - deterministic action selection
+            policy_output = mctx.muzero_policy(
+                params=params,
+                rng_key=rng,
+                root=root,
+                recurrent_fn=recurrent_fn,
+                num_simulations=num_simulations,
+                max_depth=50,
+                invalid_actions=~legal_mask,
+            )
+            action = policy_output.action
 
-        return policy_output.action, policy_output
+        return action, policy_output
 
     return init_fn, policy_fn
 
 
-def run_episode(policy_fn, params, env_step, initial_state, initial_obs, rng, max_steps=100):
+def run_episode(policy_fn, params, env_step, initial_state, initial_obs, initial_action_mask, rng, max_steps=100):
     """Run a single episode with MCTS policy.
 
     Returns:
@@ -169,13 +208,14 @@ def run_episode(policy_fn, params, env_step, initial_state, initial_obs, rng, ma
     """
     state = initial_state
     obs = initial_obs
+    action_mask = initial_action_mask
     total_reward = 0.0
 
     for step in range(max_steps):
         rng, policy_rng = jax.random.split(rng)
-        action, _ = policy_fn(params, policy_rng, state, obs)
+        action, _ = policy_fn(params, policy_rng, state, obs, action_mask)
 
-        state, obs, reward, done, _ = env_step(state, action)
+        state, obs, reward, done, _, action_mask = env_step(state, action)
         total_reward += float(reward.sum())
 
         # Check if all envs are done
@@ -204,6 +244,8 @@ if __name__ == "__main__":
                         help="Random seed (default: 0)")
     parser.add_argument("--uniform", action="store_true",
                         help="Use uniform policy (MaxEntropy) for pure tree search without learned guidance")
+    parser.add_argument("--gumbel", action="store_true",
+                        help="Use gumbel_muzero_policy for better exploration (samples from action_weights)")
     args = parser.parse_args()
 
     wp.init()
@@ -211,22 +253,23 @@ if __name__ == "__main__":
     # Create environment
     mdp = make(args.env, num_envs=args.num_envs)
     net_type = "MaxEntropy (uniform)" if args.uniform else "PolicyValueNet"
-    print(f"MCTS on {args.env}: {args.num_envs} envs, {args.num_simulations} simulations, {net_type}")
+    policy_type = "gumbel_muzero" if args.gumbel else "muzero"
+    print(f"MCTS on {args.env}: {args.num_envs} envs, {args.num_simulations} simulations, {net_type}, {policy_type}")
 
     # Create network and MCTS policy
     if args.uniform:
         network = MaxEntropyNetwork(action_dim=mdp.action_spec.n)
     else:
         network = PolicyValueNet(action_dim=mdp.action_spec.n)
-    init_fn, policy_fn = make_mcts_policy(mdp, network, num_simulations=args.num_simulations)
+    init_fn, policy_fn = make_mcts_policy(mdp, network, num_simulations=args.num_simulations, use_gumbel=args.gumbel)
 
     # Initialize
     rng = jax.random.PRNGKey(args.seed)
     rng, init_rng = jax.random.split(rng)
     params = init_fn(init_rng)
 
-    # Get initial state/obs
-    initial_state, initial_obs, env_step = create_jax_step(mdp)
+    # Get initial state/obs/action_mask
+    initial_state, initial_obs, initial_action_mask, env_step = create_jax_step(mdp)
 
     # JIT compile
     policy_fn_jit = jax.jit(policy_fn)
@@ -234,7 +277,7 @@ if __name__ == "__main__":
     print("\nCompiling MCTS policy...")
     t0 = time.time()
     rng, policy_rng = jax.random.split(rng)
-    action, _ = policy_fn_jit(params, policy_rng, initial_state, initial_obs)
+    action, _ = policy_fn_jit(params, policy_rng, initial_state, initial_obs, initial_action_mask)
     action.block_until_ready()
     print(f"  Compilation: {time.time() - t0:.2f}s")
 
@@ -245,11 +288,11 @@ if __name__ == "__main__":
 
     for ep in range(args.num_episodes):
         # Reset by getting fresh state
-        state, obs, _ = create_jax_step(mdp)
+        state, obs, action_mask, _ = create_jax_step(mdp)
 
         rng, ep_rng = jax.random.split(rng)
         reward, length, _ = run_episode(
-            policy_fn_jit, params, env_step, state, obs, ep_rng, args.max_steps
+            policy_fn_jit, params, env_step, state, obs, action_mask, ep_rng, args.max_steps
         )
         total_rewards.append(reward)
         print(f"  Episode {ep}: reward={reward:.1f}, length={length}")
