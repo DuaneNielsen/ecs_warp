@@ -45,6 +45,29 @@ class PolicyValueNet(nn.Module):
         return logits, value
 
 
+class MaxEntropyNetwork(nn.Module):
+    """Uniform policy network - provides no guidance to MCTS.
+
+    Action selection is based entirely on balanced tree search.
+    Useful as a baseline to verify MCTS search is working.
+    """
+    action_dim: int
+
+    @nn.compact
+    def __call__(self, x):
+        # Handle both single obs and batched obs
+        if x.ndim == 1:
+            # Single observation
+            logits = jnp.zeros(self.action_dim)  # Uniform policy (equal logits)
+            value = jnp.array(0.0)  # Zero value estimate
+        else:
+            # Batched observations
+            batch_size = x.shape[0]
+            logits = jnp.zeros((batch_size, self.action_dim))
+            value = jnp.zeros(batch_size)
+        return logits, value
+
+
 def make_mcts_policy(mdp, network, num_simulations=32):
     """Create an MCTS policy function for a Warp MDP.
 
@@ -166,23 +189,35 @@ if __name__ == "__main__":
     import time
     import argparse
 
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--env", type=str, default="gridworld-maze-v0")
-    parser.add_argument("--num-envs", type=int, default=4)
-    parser.add_argument("--num-simulations", type=int, default=16)
-    parser.add_argument("--num-episodes", type=int, default=10)
-    parser.add_argument("--max-steps", type=int, default=100)
-    parser.add_argument("--seed", type=int, default=0)
+    parser = argparse.ArgumentParser(description="MCTS with MCTX for Warp MDPs")
+    parser.add_argument("--env", type=str, default="gridworld-maze-v0",
+                        help="Environment ID from registry (default: gridworld-maze-v0)")
+    parser.add_argument("--num-envs", type=int, default=4,
+                        help="Number of parallel environments (default: 4)")
+    parser.add_argument("--num-simulations", type=int, default=16,
+                        help="MCTS simulations per action - more = better search but slower (default: 16)")
+    parser.add_argument("--num-episodes", type=int, default=10,
+                        help="Number of episodes to run (default: 10)")
+    parser.add_argument("--max-steps", type=int, default=100,
+                        help="Maximum steps per episode (default: 100)")
+    parser.add_argument("--seed", type=int, default=0,
+                        help="Random seed (default: 0)")
+    parser.add_argument("--uniform", action="store_true",
+                        help="Use uniform policy (MaxEntropy) for pure tree search without learned guidance")
     args = parser.parse_args()
 
     wp.init()
 
     # Create environment
     mdp = make(args.env, num_envs=args.num_envs)
-    print(f"MCTS on {args.env}: {args.num_envs} envs, {args.num_simulations} simulations")
+    net_type = "MaxEntropy (uniform)" if args.uniform else "PolicyValueNet"
+    print(f"MCTS on {args.env}: {args.num_envs} envs, {args.num_simulations} simulations, {net_type}")
 
     # Create network and MCTS policy
-    network = PolicyValueNet(action_dim=mdp.action_spec.n)
+    if args.uniform:
+        network = MaxEntropyNetwork(action_dim=mdp.action_spec.n)
+    else:
+        network = PolicyValueNet(action_dim=mdp.action_spec.n)
     init_fn, policy_fn = make_mcts_policy(mdp, network, num_simulations=args.num_simulations)
 
     # Initialize
