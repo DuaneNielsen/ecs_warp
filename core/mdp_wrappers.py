@@ -110,7 +110,7 @@ def time_limit(base_module, max_steps: int = 1000):
                   inputs=[reset_flags, state.step_count])
 
     # Return synthetic module
-    return SimpleNamespace(
+    result = SimpleNamespace(
         __name__=f'{base_module.__name__}+TimeLimit({max_steps})',
         State=ExtendedState,
         Config=base_module.Config,
@@ -123,10 +123,12 @@ def time_limit(base_module, max_steps: int = 1000):
         reset_f=reset_f,
         obs_f=base_module.obs_f,
         legal_actions_f=base_module.legal_actions_f,
-        # Pass through optional info_capture_f if present
-        **({"info_capture_f": base_module.info_capture_f}
-           if hasattr(base_module, "info_capture_f") else {}),
     )
+    # Pass through optional attributes
+    for attr in ("info_capture_f", "OBS_TYPES", "DEFAULT_OBS_TYPE"):
+        if hasattr(base_module, attr):
+            setattr(result, attr, getattr(base_module, attr))
+    return result
 
 
 # =============================================================================
@@ -149,10 +151,13 @@ def _update_episode_stats(
     episode_return[i] = episode_return[i] + reward[i]
     episode_length[i] = episode_length[i] + 1
 
-    # If done, save to returned stats
+    # If done, save to returned stats and reset for next episode
     if done[i] != 0:
         returned_episode_return[i] = episode_return[i]
         returned_episode_length[i] = episode_length[i]
+        # Reset for next episode (auto-reset already happened in step)
+        episode_return[i] = 0.0
+        episode_length[i] = 0
 
 
 @wp.kernel

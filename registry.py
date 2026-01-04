@@ -216,16 +216,22 @@ def _make_gridworld(
         num_envs: Number of parallel environments
         level: Level name from gridworld_levels registry
         obs_type: Observation type name (default: module's DEFAULT_OBS_TYPE)
-        max_steps: Optional time limit hint for wrappers
+        max_steps: Optional time limit (enforced via time_limit wrapper)
 
     Returns:
         MDPSpec with NESW action interface (4 actions: up/down/left/right)
     """
     from envs import gridworld, gridworld_levels, gridworld_render, gridworld_gpu_render
     from core.mdp_core import create_mdp_from_module, wrap_action_space
+    from core.mdp_wrappers import time_limit
 
     # Allocate and configure
     config = _make_gridworld_config(num_envs, level)
+
+    # Apply time_limit wrapper if specified
+    mdp_module = gridworld
+    if max_steps is not None:
+        mdp_module = time_limit(gridworld, max_steps=max_steps)
 
     # Get available obs types from module
     available_obs_types = list(gridworld.OBS_TYPES.keys())
@@ -243,7 +249,7 @@ def _make_gridworld(
 
     # Create inner MDP with positional actions
     inner_init, inner_step = create_mdp_from_module(
-        gridworld,
+        mdp_module,
         obs_f=ot.obs_f,
         obs_allocator=ot.allocate,
     )
@@ -260,7 +266,7 @@ def _make_gridworld(
         init=init_fn,
         step=step_fn,
         config=config,
-        module=gridworld,
+        module=mdp_module,
         num_envs=num_envs,
         obs_type=ot,
         action_spec=action_spec(4),  # NESW: 0=up, 1=down, 2=left, 3=right

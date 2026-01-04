@@ -340,7 +340,7 @@ def step_func(
     # Copy MDP outputs
     wp.copy(obs_out, obs_buf)
     wp.copy(reward_out, reward_buf)
-    wp.launch(copy_int_to_float, dim=num_envs, inputs=[done_buf, done_out])
+    wp.launch(termination_to_binary, dim=num_envs, inputs=[done_buf, done_out])
     wp.copy(returned_returns_out, state.returned_episode_return)
 '''
 
@@ -356,7 +356,7 @@ def step_func(
         'done_buf': done_buf,
         'info_buf': info_buf,
         'num_envs': num_envs,
-        'copy_int_to_float': _copy_int_to_float,
+        'termination_to_binary': _termination_to_binary,
     }
     exec(func_code, local_vars)
     step_func = local_vars['step_func']
@@ -408,14 +408,14 @@ def step_func(
 
 
 # =============================================================================
-# Kernel for int32 to float32 conversion (done flags)
+# Kernel for termination signal normalization
 # =============================================================================
 
 @wp.kernel
-def _copy_int_to_float(src: wp.array(dtype=wp.int32), dst: wp.array(dtype=wp.float32)):
-    """Convert int32 done flags to float32 for JAX."""
+def _termination_to_binary(src: wp.array(dtype=wp.int32), dst: wp.array(dtype=wp.float32)):
+    """Convert termination signal to binary float (0.0 or 1.0)."""
     i = wp.tid()
-    dst[i] = wp.float32(src[i])
+    dst[i] = wp.float32(wp.min(src[i], 1))
 
 
 # =============================================================================
@@ -509,7 +509,7 @@ def create_jax_step(
             )
             wp.copy(obs_out, obs_buf)
             wp.copy(reward_out, reward_buf)
-            wp.launch(_copy_int_to_float, dim=num_envs, inputs=[done_buf, done_out])
+            wp.launch(_termination_to_binary, dim=num_envs, inputs=[done_buf, done_out])
             wp.copy(returned_returns_out, warp_state_ref[0].returned_episode_return)
 
         jax_step = jax_callable(jax_step_func, num_outputs=4)

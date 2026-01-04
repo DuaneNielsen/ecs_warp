@@ -480,6 +480,7 @@ def terminated_system(state: State, config: Config, terminated: wp.array(dtype=w
     """System: Check termination conditions (goal or death).
 
     Requires: state.on_goal precomputed via check_goals_tiled.
+    Sets terminated=1 for any terminal state (goal or lava), 0 otherwise.
     """
     i = wp.tid()
     px = state.pos.x[i, 0]
@@ -487,7 +488,7 @@ def terminated_system(state: State, config: Config, terminated: wp.array(dtype=w
 
     terrain_val = get_terrain(state.terrain, config.grid_width, i, px, py)
     if terrain_val == TERRAIN_LAVA:
-        terminated[i] = 3  # DEAD
+        terminated[i] = 1  # DEAD (lava)
     elif state.on_goal[i] != 0:
         terminated[i] = 1  # TERMINATED (goal reached)
     else:
