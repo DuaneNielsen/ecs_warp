@@ -468,7 +468,7 @@ def reward_system(state: State, config: Config, reward: wp.array(dtype=wp.float3
 
     terrain_val = get_terrain(state.terrain, config.grid_width, i, px, py)
     if terrain_val == TERRAIN_LAVA:
-        reward[i] = -1.0
+        reward[i] = 0.0  # No penalty for lava, just episode termination
     elif state.on_goal[i] != 0:
         reward[i] = 1.0
     else:
@@ -1022,10 +1022,10 @@ def configure_world_from_array(
     if lava:
         set_lava(config, world_idx, lava)
 
-    # Set goals and spawn
+    # Set goals and spawn (flip y to match terrain)
     for gx, gy in goals:
-        add_goal(config, world_idx, gx, gy)
-    set_spawn(config, world_idx, spawn[0], spawn[1])
+        add_goal(config, world_idx, gx, height - 1 - gy)
+    set_spawn(config, world_idx, spawn[0], height - 1 - spawn[1])
 
 
 # =============================================================================

@@ -301,7 +301,7 @@ _register_gridworld("gridworld-corridor-v0", level="corridor", max_steps=50)
 _register_gridworld("gridworld-empty-v0", level="empty_8x8", max_steps=100)
 _register_gridworld("gridworld-delayed-v0", level="delayed_goal", max_steps=20)
 _register_gridworld("gridworld-tmaze-v0", level="t_maze", max_steps=20)
-_register_gridworld("gridworld-tmaze-lava-v0", level="t_maze_lava", max_steps=50)
+_register_gridworld("gridworld-tmaze-lava-v0", level="t_maze_lava", max_steps=500)
 
 # Large benchmark levels
 _register_gridworld("gridworld-32x32-v0", level="empty_32x32", max_steps=500)

@@ -206,7 +206,7 @@ register_level("t_maze_lava", [
     [W, W, W, _, _, _, _, L, W, W],
     [W, W, W, _, L, _, _, _, W, W],
     [W, W, W, _, _, _, _, _, W, W],  # bottom: spawn here
-], goals=[(9, 9)], spawn=(4, 3))
+], goals=[(9, 0)], spawn=(5, 9))
 
 # fmt: on
 
