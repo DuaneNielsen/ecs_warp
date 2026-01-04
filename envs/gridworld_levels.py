@@ -163,6 +163,13 @@ register_level("empty_8x8", [
     [_, _, _, _, _, _, _, _],
 ], goals=[(7, 7)], spawn=(0, 0))
 
+# Tiny 3x3 for testing (2 steps to goal)
+register_level("tiny_3x3", [
+    [_, _, _],
+    [_, _, _],
+    [_, _, _],
+], goals=[(2, 2)], spawn=(0, 0))
+
 # Long narrow corridor
 register_level("corridor", [
     [W, W, W, W, W, W, W, W],
@@ -186,12 +193,12 @@ register_level("delayed_goal", [
 # T-maze: lava left, goal right
 # Agent spawns partway up stem, must choose left (death) or right (goal)
 register_level("t_maze", [
-    [L, _, _, _, _, _, _],  # top bar: lava left, goal at (6,4)
+    [L, _, _, _, _, _, _],  # top bar: lava left, goal at right
     [W, W, _, _, _, W, W],  # stem with walls
     [W, W, _, _, _, W, W],
     [W, W, _, _, _, W, W],
     [W, W, _, _, _, W, W],
-], goals=[(6, 4)], spawn=(3, 2))
+], goals=[(6, 0)], spawn=(3, 2))
 
 # 10x10 T-maze with lava hazards
 # Wide stem, left branch has scattered lava leading to lava pit, right branch has goal

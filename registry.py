@@ -302,6 +302,7 @@ _register_gridworld("gridworld-empty-v0", level="empty_8x8", max_steps=100)
 _register_gridworld("gridworld-delayed-v0", level="delayed_goal", max_steps=20)
 _register_gridworld("gridworld-tmaze-v0", level="t_maze", max_steps=20)
 _register_gridworld("gridworld-tmaze-lava-v0", level="t_maze_lava", max_steps=500)
+_register_gridworld("gridworld-tiny-v0", level="tiny_3x3", max_steps=10)
 
 # Large benchmark levels
 _register_gridworld("gridworld-32x32-v0", level="empty_32x32", max_steps=500)
