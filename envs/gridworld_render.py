@@ -104,28 +104,26 @@ class ASCIIRenderer:
 
     Args:
         config: Gridworld config
-        world_idx: Which world to render (default 0, or None for tiled)
-        tiled: If True, render all worlds in tiled layout
-        rows: Rows for tiled layout (default 2)
-        cols: Cols for tiled layout (default 4)
+        grid_cols: Columns for tiled layout (default: auto from num_worlds)
+        **kwargs: Ignored (for compatibility with GPU renderer kwargs like tile_size, title)
     """
 
     def __init__(
         self,
         config: Config,
-        world_idx: Optional[int] = 0,
-        tiled: bool = False,
-        rows: int = 2,
-        cols: int = 4,
+        grid_cols: Optional[int] = None,
+        **kwargs,  # Accept and ignore GPU renderer kwargs (tile_size, title, etc.)
     ):
         self.config = config
-        self.world_idx = world_idx
-        self.tiled = tiled
-        self.rows = rows
-        self.cols = cols
+        # Auto-calculate layout from num_worlds (same as GPU renderer)
+        import math
+        if grid_cols is None:
+            grid_cols = int(math.ceil(math.sqrt(config.num_worlds)))
+        self.cols = grid_cols
+        self.rows = int(math.ceil(config.num_worlds / grid_cols))
 
     def render(self, state: State) -> str:
-        """Render state to ASCII string.
+        """Render state to ASCII string (tiled layout).
 
         Args:
             state: Current gridworld state
@@ -133,10 +131,7 @@ class ASCIIRenderer:
         Returns:
             ASCII string representation
         """
-        if self.tiled:
-            return render_tiled(state, self.config, self.rows, self.cols)
-        else:
-            return render(state, self.config, self.world_idx or 0)
+        return render_tiled(state, self.config, self.rows, self.cols)
 
     def is_running(self) -> bool:
         """ASCII renderer is always 'running' (no window to close)."""

@@ -24,7 +24,7 @@ import time
 import pickle
 
 from registry import make
-from core.jax_wrapper import create_jax_step
+from core.jax_wrapper import create_jax_step, pytree_to_warp_struct
 
 
 # =============================================================================
@@ -445,6 +445,109 @@ def make_evaluate(mdp, network, num_simulations=32, max_steps=100):
     return jax.jit(evaluate)
 
 
+def make_visual_evaluate(mdp, network, num_simulations=32, max_steps=100, render_format="gpu"):
+    """Create evaluation function with visualization.
+
+    Args:
+        mdp: MDPSpec from registry
+        network: Flax neural network module
+        num_simulations: MCTS simulations per step
+        max_steps: Maximum steps per episode
+        render_format: Renderer format (e.g., "gpu", "ascii")
+
+    Returns:
+        (evaluate_fn, renderer, viz_state) tuple
+    """
+    initial_state, initial_obs, initial_action_mask, env_step = create_jax_step(mdp)
+    recurrent_fn = make_recurrent_fn(env_step, network)
+
+    # Create renderer and visualization state
+    renderer = mdp.create_renderer(render_format, tile_size=32, grid_cols=2, title="MCTS Eval")
+    viz_state = mdp.init(mdp.config)[0]
+
+    def single_step(params, rng, state, obs, action_mask):
+        """Single MCTS step for visualization."""
+        # Get root policy/value
+        logits, value = network.apply(params, obs)
+        logits = logits - jnp.max(logits, axis=-1, keepdims=True)
+        legal_mask = action_mask.astype(jnp.bool_)
+        logits = jnp.where(legal_mask, logits, jnp.finfo(logits.dtype).min)
+
+        root = mctx.RootFnOutput(
+            prior_logits=logits,
+            value=value,
+            embedding=state,
+        )
+
+        # Run MCTS
+        policy_output = mctx.muzero_policy(
+            params=params,
+            rng_key=rng,
+            root=root,
+            recurrent_fn=recurrent_fn,
+            num_simulations=num_simulations,
+            max_depth=50,
+            invalid_actions=~legal_mask,
+        )
+
+        action = policy_output.action
+        new_state, new_obs, reward, done, _, new_action_mask = env_step(state, action)
+
+        return new_state, new_obs, new_action_mask, reward, done
+
+    single_step_jit = jax.jit(single_step)
+
+    def evaluate(params, rng, render_delay=0.1):
+        """Run visual evaluation with rendering.
+
+        Args:
+            params: Network parameters
+            rng: Random key
+            render_delay: Seconds to wait between frames
+
+        Returns:
+            metrics dict
+        """
+        state = initial_state
+        obs = initial_obs
+        action_mask = initial_action_mask
+        total_rewards = jnp.zeros(obs.shape[0])
+        done_flags = jnp.zeros(obs.shape[0])
+
+        for step in range(max_steps):
+            if not renderer.is_running():
+                break
+
+            # Render current state
+            pytree_to_warp_struct(state, viz_state)
+            wp.synchronize()
+            output = renderer.render(viz_state)
+            # ASCII renderer returns string, GPU renderer returns None
+            if output is not None:
+                print("\033[H\033[J", end="")  # Clear screen
+                print(output)
+            time.sleep(render_delay)
+
+            # Take step
+            rng, step_rng = jax.random.split(rng)
+            state, obs, action_mask, reward, done = single_step_jit(params, step_rng, state, obs, action_mask)
+
+            # Update rewards only for non-done envs
+            total_rewards = total_rewards + reward * (1.0 - done_flags)
+            done_flags = jnp.maximum(done_flags, done)
+
+            # Check if all done
+            if done_flags.sum() >= done_flags.shape[0]:
+                break
+
+        return {
+            'success_rate': float((total_rewards > 0).mean()),
+            'avg_reward': float(total_rewards.mean()),
+        }
+
+    return evaluate, renderer, viz_state
+
+
 # =============================================================================
 # Main Training Loop
 # =============================================================================
@@ -459,6 +562,8 @@ def train(
     eval_interval: int = 10,
     seed: int = 0,
     save_path: str = None,
+    visualize: str = None,
+    eval_envs: int = 4,
 ):
     """Main training loop.
 
@@ -472,10 +577,14 @@ def train(
         eval_interval: Evaluate every N iterations
         seed: Random seed
         save_path: Path to save model checkpoints
+        visualize: Renderer format for visualization (e.g., "gpu", "ascii"). None to disable.
+        eval_envs: Number of environments for evaluation/visualization
     """
     print(f"MCTS Training: {env_id}")
     print(f"  num_envs={num_envs}, num_simulations={num_simulations}, max_steps={max_steps}")
     print(f"  max_iters={max_iters}, learning_rate={learning_rate}")
+    if visualize:
+        print(f"  visualization={visualize} ({eval_envs} envs)")
 
     # Initialize
     wp.init()
@@ -502,6 +611,15 @@ def train(
     train_step = make_train_step(network, optimizer)
     evaluate_fn = make_evaluate(mdp, network, num_simulations, max_steps)
 
+    # Create visual evaluation if requested
+    visual_eval_fn = None
+    renderer = None
+    if visualize:
+        eval_mdp = make(env_id, num_envs=eval_envs)
+        visual_eval_fn, renderer, _ = make_visual_evaluate(
+            eval_mdp, network, num_simulations, max_steps, render_format=visualize
+        )
+
     # JIT compile
     print("\nCompiling...")
     t0 = time.time()
@@ -517,6 +635,11 @@ def train(
     # Training loop
     print(f"\nTraining for {max_iters} iterations...")
     for iteration in range(max_iters):
+        # Check if renderer closed
+        if renderer and not renderer.is_running():
+            print("\nRenderer closed, stopping training.")
+            break
+
         iter_start = time.time()
 
         # Self-play
@@ -537,7 +660,7 @@ def train(
 
         iter_time = time.time() - iter_start
 
-        # Logging
+        # Logging and evaluation
         if iteration % eval_interval == 0:
             rng, eval_rng = jax.random.split(rng)
             eval_metrics = evaluate_fn(params, eval_rng)
@@ -548,6 +671,11 @@ def train(
                   f"success={eval_metrics['success_rate']:.2%} "
                   f"reward={eval_metrics['avg_reward']:.3f} | "
                   f"{iter_time:.2f}s")
+
+            # Visual evaluation if enabled
+            if visual_eval_fn and renderer and renderer.is_running():
+                rng, visual_rng = jax.random.split(rng)
+                visual_eval_fn(params, visual_rng, render_delay=0.05)
 
             # Save checkpoint
             if save_path:
@@ -566,6 +694,10 @@ def train(
                     pickle.dump(ckpt, f)
 
     print("\nTraining complete!")
+
+    # Close renderer if open
+    if renderer:
+        renderer.close()
 
     # Final evaluation
     rng, eval_rng = jax.random.split(rng)
@@ -597,6 +729,10 @@ if __name__ == "__main__":
                         help="Random seed")
     parser.add_argument("--save-path", type=str, default=None,
                         help="Path to save checkpoints")
+    parser.add_argument("--visualize", type=str, default=None,
+                        help="Renderer format for visualization (e.g., 'gpu', 'ascii')")
+    parser.add_argument("--eval-envs", type=int, default=4,
+                        help="Number of environments for visualization")
     args = parser.parse_args()
 
     train(
@@ -609,6 +745,8 @@ if __name__ == "__main__":
         eval_interval=args.eval_interval,
         seed=args.seed,
         save_path=args.save_path,
+        visualize=args.visualize,
+        eval_envs=args.eval_envs,
     )
 
     wp.synchronize()
