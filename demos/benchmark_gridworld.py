@@ -39,13 +39,8 @@ def benchmark_config(name, grid_width, grid_height, max_goals, num_worlds, num_s
         gridworld.set_spawn(config, w, 1, 1)
         gridworld.add_goal(config, w, grid_width - 2, grid_height - 2)
 
-    # Initialize state
-    state = init(config)
-
-    # Allocate buffers
-    obs_buf = gridworld.Obs.allocate(config)
-    reward_buf = wp.zeros(num_worlds, dtype=wp.float32)
-    done_buf = wp.zeros(num_worlds, dtype=wp.int32)
+    # Initialize state and buffers using new API
+    state, config, obs, action_mask, reward, done, info = init(config)
 
     # Random actions
     actions = wp.array([i % 4 for i in range(num_worlds)], dtype=wp.int32)
@@ -54,13 +49,13 @@ def benchmark_config(name, grid_width, grid_height, max_goals, num_worlds, num_s
 
     # Warmup
     for _ in range(warmup_steps):
-        step(state, actions, config, obs_buf, reward_buf, done_buf)
+        step(state, actions, config, obs, action_mask, reward, done, info)
     wp.synchronize()
 
     # Benchmark
     start = time.perf_counter()
     for _ in range(num_steps):
-        step(state, actions, config, obs_buf, reward_buf, done_buf)
+        step(state, actions, config, obs, action_mask, reward, done, info)
     wp.synchronize()
     elapsed = time.perf_counter() - start
 
@@ -78,7 +73,7 @@ def benchmark_config(name, grid_width, grid_height, max_goals, num_worlds, num_s
 
 def main():
     parser = argparse.ArgumentParser(description="Benchmark gridworld environment")
-    parser.add_argument("configs", nargs="*", default=DEFAULT_CONFIGS,
+    parser.add_argument("configs", nargs="*", default=None,
                         choices=list(CONFIGS.keys()), metavar="CONFIG",
                         help=f"Grid configs to run: {', '.join(CONFIGS.keys())}")
     parser.add_argument("-n", "--num-steps", type=int, default=1000,
@@ -89,7 +84,7 @@ def main():
                         help="Warmup steps (default: 100)")
     args = parser.parse_args()
 
-    # Handle empty configs (argparse quirk with nargs="*")
+    # Use defaults if no configs specified
     configs_to_run = args.configs if args.configs else DEFAULT_CONFIGS
 
     wp.init()
