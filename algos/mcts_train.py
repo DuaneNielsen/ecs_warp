@@ -103,6 +103,7 @@ class SelfplayOutput(NamedTuple):
     reward: jnp.ndarray        # (max_steps, batch)
     terminated: jnp.ndarray    # (max_steps, batch)
     discount: jnp.ndarray      # (max_steps, batch)
+    episode_length: jnp.ndarray # (max_steps, batch) - returned episode length when done
 
 
 class Sample(NamedTuple):
@@ -117,12 +118,13 @@ class Sample(NamedTuple):
 # MCTS Components
 # =============================================================================
 
-def make_recurrent_fn(env_step, network):
+def make_recurrent_fn(env_step, network, gamma=0.99):
     """Create MCTX recurrent function for tree search.
 
     Args:
         env_step: JAX step function from create_jax_step
         network: Flax neural network module
+        gamma: Discount factor
 
     Returns:
         recurrent_fn compatible with MCTX
@@ -147,8 +149,8 @@ def make_recurrent_fn(env_step, network):
         # Terminal value handling
         value = jnp.where(done > 0.5, 0.0, value)
 
-        # Discount: 0 for terminal, 1 for continuing
-        discount = 1.0 - done
+        # Discount: 0 for terminal, gamma for continuing
+        discount = gamma * (1.0 - done)
 
         recurrent_output = mctx.RecurrentFnOutput(
             reward=reward,
@@ -194,7 +196,7 @@ def make_auto_reset(mdp):
 # Self-Play
 # =============================================================================
 
-def make_selfplay(mdp, network, num_simulations=32, max_steps=100):
+def make_selfplay(mdp, network, num_simulations=32, max_steps=100, gamma=0.99):
     """Create self-play function for trajectory collection.
 
     Args:
@@ -202,12 +204,13 @@ def make_selfplay(mdp, network, num_simulations=32, max_steps=100):
         network: Flax neural network module
         num_simulations: MCTS simulations per step
         max_steps: Maximum steps per trajectory
+        gamma: Discount factor
 
     Returns:
         selfplay_fn(params, rng) -> SelfplayOutput
     """
     initial_state, initial_obs, initial_action_mask, env_step = make_auto_reset(mdp)
-    recurrent_fn = make_recurrent_fn(env_step, network)
+    recurrent_fn = make_recurrent_fn(env_step, network, gamma)
 
     def selfplay(params, rng):
         """Generate self-play trajectories.
@@ -259,7 +262,10 @@ def make_selfplay(mdp, network, num_simulations=32, max_steps=100):
             new_state, new_obs, reward, done, _, new_action_mask = env_step(state, action)
 
             # Compute discount
-            discount = 1.0 - done
+            discount = gamma * (1.0 - done)
+
+            # Get episode length (only valid when done)
+            ep_length = new_state['returned_episode_length']
 
             # Output for this step
             step_output = SelfplayOutput(
@@ -268,6 +274,7 @@ def make_selfplay(mdp, network, num_simulations=32, max_steps=100):
                 reward=reward,
                 terminated=done,
                 discount=discount,
+                episode_length=ep_length,
             )
 
             return (new_state, new_obs, new_action_mask), step_output
@@ -356,12 +363,17 @@ def make_loss_fn(network):
         value_loss = optax.l2_loss(value, samples.value_tgt)
         value_loss = jnp.mean(value_loss * samples.mask)
 
+        # Policy entropy: -sum(p * log(p))
+        probs = jax.nn.softmax(logits, axis=-1)
+        entropy = -jnp.sum(probs * jnp.log(probs + 1e-8), axis=-1).mean()
+
         total_loss = policy_loss + value_loss
 
         metrics = {
             'policy_loss': policy_loss,
             'value_loss': value_loss,
             'total_loss': total_loss,
+            'entropy': entropy,
         }
 
         return total_loss, metrics
@@ -396,7 +408,7 @@ def make_train_step(network, optimizer):
 # Evaluation (Phase 6)
 # =============================================================================
 
-def make_evaluate(mdp, network, num_simulations=32, max_steps=100):
+def make_evaluate(mdp, network, num_simulations=32, max_steps=100, gamma=0.99):
     """Create evaluation function.
 
     Args:
@@ -404,20 +416,18 @@ def make_evaluate(mdp, network, num_simulations=32, max_steps=100):
         network: Flax neural network module
         num_simulations: MCTS simulations per step
         max_steps: Maximum steps per episode
+        gamma: Discount factor
 
     Returns:
         evaluate_fn(params, rng) -> metrics_dict
     """
     initial_state, initial_obs, initial_action_mask, env_step = create_jax_step(mdp)
-    recurrent_fn = make_recurrent_fn(env_step, network)
+    recurrent_fn = make_recurrent_fn(env_step, network, gamma)
 
     def evaluate(params, rng):
         """Evaluate policy without exploration."""
         def step_fn(carry, rng_step):
-            state, obs, action_mask, total_reward, done_flag = carry
-
-            # Skip if already done
-            # (we still step to keep shapes consistent, but results are ignored)
+            state, obs, action_mask = carry
 
             # Get root policy/value
             logits, value = network.apply(params, obs)
@@ -448,43 +458,38 @@ def make_evaluate(mdp, network, num_simulations=32, max_steps=100):
             # Step environment
             new_state, new_obs, reward, done, _, new_action_mask = env_step(state, action)
 
-            # Update reward only if not already done
-            new_reward = total_reward + reward * (1.0 - done_flag)
-            new_done_flag = jnp.maximum(done_flag, done)
+            # Collect episode stats from LogWrapper (returned_episode_return updated on done)
+            returned_return = new_state['returned_episode_return']
+            returned_length = new_state['returned_episode_length']
 
-            return (new_state, new_obs, new_action_mask, new_reward, new_done_flag), done
+            return (new_state, new_obs, new_action_mask), (done, returned_return, returned_length)
 
         # Run evaluation
         rng_steps = jax.random.split(rng, max_steps)
-        batch_size = initial_obs.shape[0]
-        initial_carry = (
-            initial_state,
-            initial_obs,
-            initial_action_mask,
-            jnp.zeros(batch_size),  # total_reward
-            jnp.zeros(batch_size),  # done_flag
-        )
+        initial_carry = (initial_state, initial_obs, initial_action_mask)
 
-        (_, _, _, total_rewards, _), dones = jax.lax.scan(
+        _, (dones, returns, lengths) = jax.lax.scan(
             step_fn, initial_carry, rng_steps
         )
 
-        # Compute metrics
-        success_rate = (total_rewards > 0).mean()
-        avg_reward = total_rewards.mean()
-        episode_done = dones.sum(axis=0) > 0  # Did any step terminate?
-        completion_rate = episode_done.mean()
+        # Compute metrics from LogWrapper data
+        done_mask = dones > 0.5
+        num_episodes = done_mask.sum()
+        safe_num_episodes = jnp.maximum(num_episodes, 1)
+
+        avg_return = (returns * done_mask).sum() / safe_num_episodes
+        avg_length = (lengths * done_mask).sum() / safe_num_episodes
 
         return {
-            'success_rate': success_rate,
-            'avg_reward': avg_reward,
-            'completion_rate': completion_rate,
+            'avg_return': avg_return,
+            'avg_length': avg_length,
+            'num_episodes': num_episodes,
         }
 
     return jax.jit(evaluate)
 
 
-def make_visual_evaluate(mdp, network, num_simulations=32, max_steps=100, render_format="gpu"):
+def make_visual_evaluate(mdp, network, num_simulations=32, max_steps=100, gamma=0.99, render_format="gpu"):
     """Create evaluation function with visualization.
 
     Args:
@@ -492,13 +497,14 @@ def make_visual_evaluate(mdp, network, num_simulations=32, max_steps=100, render
         network: Flax neural network module
         num_simulations: MCTS simulations per step
         max_steps: Maximum steps per episode
+        gamma: Discount factor
         render_format: Renderer format (e.g., "gpu", "ascii")
 
     Returns:
         (evaluate_fn, renderer, viz_state) tuple
     """
     initial_state, initial_obs, initial_action_mask, env_step = create_jax_step(mdp)
-    recurrent_fn = make_recurrent_fn(env_step, network)
+    recurrent_fn = make_recurrent_fn(env_step, network, gamma)
 
     # Create renderer and visualization state
     renderer = mdp.create_renderer(render_format, tile_size=32, grid_cols=2, title="MCTS Eval")
@@ -595,9 +601,10 @@ def train(
     env_id: str = "gridworld-tmaze-v0",
     num_envs: int = 64,
     num_simulations: int = 32,
-    max_steps: int = 50,
+    max_steps: int = None,  # Default to env's max_steps
     max_iters: int = 100,
     learning_rate: float = 1e-3,
+    gamma: float = 0.99,
     eval_interval: int = 10,
     seed: int = 0,
     save_path: str = None,
@@ -617,9 +624,10 @@ def train(
         env_id: Environment ID from registry
         num_envs: Number of parallel environments
         num_simulations: MCTS simulations per step
-        max_steps: Maximum steps per trajectory
+        max_steps: Maximum steps per trajectory (default: env's max_steps)
         max_iters: Number of training iterations
         learning_rate: Adam learning rate
+        gamma: Discount factor
         eval_interval: Evaluate every N iterations (0 to disable periodic eval)
         seed: Random seed
         save_path: Path to save final model checkpoint
@@ -632,10 +640,21 @@ def train(
     if eval_only and not load_path:
         raise ValueError("--eval-only requires --load to specify a checkpoint")
 
+    # Initialize
+    wp.init()
+    rng = jax.random.PRNGKey(seed)
+
+    # Create environment
+    mdp = make(env_id, num_envs=num_envs)
+
+    # Use env's max_steps if not specified
+    if max_steps is None:
+        max_steps = mdp.max_steps if mdp.max_steps else 100
+
     mode = "Eval" if eval_only else "Train"
     print(f"MCTS {mode}: {env_id}")
     print(f"  num_envs={num_envs}, num_simulations={num_simulations}, max_steps={max_steps}")
-    print(f"  max_iters={max_iters}, learning_rate={learning_rate}")
+    print(f"  max_iters={max_iters}, learning_rate={learning_rate}, gamma={gamma}")
     if load_path:
         print(f"  loading from: {load_path}")
     if save_path:
@@ -643,12 +662,6 @@ def train(
     if visualize:
         print(f"  visualization={visualize} ({eval_envs} envs)")
 
-    # Initialize
-    wp.init()
-    rng = jax.random.PRNGKey(seed)
-
-    # Create environment
-    mdp = make(env_id, num_envs=num_envs)
     num_actions = mdp.action_spec.n
     obs_dim = mdp.obs_type.spec.size
 
@@ -672,11 +685,11 @@ def train(
     selfplay_jit = None
     train_step = None
     if not eval_only:
-        selfplay_fn = make_selfplay(mdp, network, num_simulations, max_steps)
+        selfplay_fn = make_selfplay(mdp, network, num_simulations, max_steps, gamma)
         selfplay_jit = jax.jit(selfplay_fn)
         train_step = make_train_step(network, optimizer)
 
-    evaluate_fn = make_evaluate(mdp, network, num_simulations, max_steps)
+    evaluate_fn = make_evaluate(mdp, network, num_simulations, max_steps, gamma)
 
     # Create visual evaluation if requested
     visual_eval_fn = None
@@ -684,7 +697,7 @@ def train(
     if visualize:
         eval_mdp = make(env_id, num_envs=eval_envs)
         visual_eval_fn, renderer, _ = make_visual_evaluate(
-            eval_mdp, network, num_simulations, max_steps, render_format=visualize
+            eval_mdp, network, num_simulations, max_steps, gamma, render_format=visualize
         )
 
     # JIT compile
@@ -729,16 +742,24 @@ def train(
 
             iter_time = time.time() - iter_start
 
+            # Compute episode stats from selfplay data
+            done_mask = data.terminated > 0.5
+            num_episodes = done_mask.sum()
+            safe_num_episodes = jnp.maximum(num_episodes, 1)
+
+            # Average return and length of completed episodes
+            sp_avg_return = (data.reward * done_mask).sum() / safe_num_episodes
+            sp_avg_len = (data.episode_length * done_mask).sum() / safe_num_episodes
+
             # Logging and evaluation (skip if eval_interval=0)
             if eval_interval > 0 and iteration % eval_interval == 0:
                 rng, eval_rng = jax.random.split(rng)
                 eval_metrics = evaluate_fn(params, eval_rng)
 
                 print(f"Iter {iteration:4d} | "
-                      f"policy_loss={metrics['policy_loss']:.4f} "
-                      f"value_loss={metrics['value_loss']:.4f} | "
-                      f"success={eval_metrics['success_rate']:.2%} "
-                      f"reward={eval_metrics['avg_reward']:.3f} | "
+                      f"loss: p={metrics['policy_loss']:.3f} v={metrics['value_loss']:.3f} ent={metrics['entropy']:.2f} | "
+                      f"eval: r={eval_metrics['avg_return']:.2f} len={eval_metrics['avg_length']:.1f} n={int(eval_metrics['num_episodes'])} | "
+                      f"sp: r={sp_avg_return:.2f} len={sp_avg_len:.1f} n={int(num_episodes)} | "
                       f"{iter_time:.2f}s")
 
                 # Visual evaluation if enabled
@@ -748,8 +769,8 @@ def train(
             elif eval_interval == 0 and iteration % 10 == 0:
                 # Minimal logging when eval disabled
                 print(f"Iter {iteration:4d} | "
-                      f"policy_loss={metrics['policy_loss']:.4f} "
-                      f"value_loss={metrics['value_loss']:.4f} | "
+                      f"loss: p={metrics['policy_loss']:.3f} v={metrics['value_loss']:.3f} ent={metrics['entropy']:.2f} | "
+                      f"sp: r={sp_avg_return:.2f} len={sp_avg_len:.1f} n={int(num_episodes)} | "
                       f"{iter_time:.2f}s")
 
         print("\nTraining complete!")
@@ -758,7 +779,8 @@ def train(
     print("\nEvaluation:")
     rng, eval_rng = jax.random.split(rng)
     eval_metrics = evaluate_fn(params, eval_rng)
-    print(f"  success={eval_metrics['success_rate']:.2%} reward={eval_metrics['avg_reward']:.3f}")
+    print(f"  return={eval_metrics['avg_return']:.3f} len={eval_metrics['avg_length']:.1f} "
+          f"episodes={int(eval_metrics['num_episodes'])}")
 
     # Visual evaluation (run longer in eval_only mode)
     if visual_eval_fn and renderer and renderer.is_running():
@@ -797,12 +819,14 @@ if __name__ == "__main__":
                         help="Number of parallel environments")
     parser.add_argument("--num-simulations", type=int, default=32,
                         help="MCTS simulations per step")
-    parser.add_argument("--max-steps", type=int, default=50,
-                        help="Maximum steps per trajectory")
+    parser.add_argument("--max-steps", type=int, default=None,
+                        help="Maximum steps per trajectory (default: env's max_steps)")
     parser.add_argument("--max-iters", type=int, default=100,
                         help="Number of training iterations")
     parser.add_argument("--learning-rate", type=float, default=1e-3,
                         help="Adam learning rate")
+    parser.add_argument("--gamma", type=float, default=0.99,
+                        help="Discount factor")
     parser.add_argument("--eval-interval", type=int, default=10,
                         help="Evaluate every N iterations (0 to disable periodic eval)")
     parser.add_argument("--seed", type=int, default=0,
@@ -826,6 +850,7 @@ if __name__ == "__main__":
         max_steps=args.max_steps,
         max_iters=args.max_iters,
         learning_rate=args.learning_rate,
+        gamma=args.gamma,
         eval_interval=args.eval_interval,
         seed=args.seed,
         save_path=args.save,
