@@ -66,7 +66,7 @@ def make_ppo(config, mdp):
     num_actions = mdp.action_spec.n
 
     # Create JAX step function
-    initial_state, initial_obs, env_step = create_jax_step(mdp)
+    initial_state, initial_obs, _, env_step = create_jax_step(mdp)
 
     network = ActorCritic(num_actions, activation=config["activation"])
 
@@ -164,7 +164,7 @@ def make_ppo(config, mdp):
             state, obs, rng = carry
             rng, action_rng = jax.random.split(rng)
             action, value, log_prob = get_action_and_value(params, obs, action_rng)
-            new_state, next_obs, reward, done, returned_returns = env_step(state, action)
+            new_state, next_obs, reward, done, returned_returns, _ = env_step(state, action)
             transition = {
                 "obs": obs,
                 "action": action,
@@ -317,8 +317,8 @@ if __name__ == "__main__":
         # Create eval MDPs
         eval_mdp_greedy = make(config["env"], num_envs=4)
         eval_mdp_sample = make(config["env"], num_envs=4)
-        _, _, greedy_step = create_jax_step(eval_mdp_greedy)
-        _, _, sample_step = create_jax_step(eval_mdp_sample)
+        _, _, _, greedy_step = create_jax_step(eval_mdp_greedy)
+        _, _, _, sample_step = create_jax_step(eval_mdp_sample)
 
         # Optional renderers
         renderer_greedy, renderer_sample = None, None
@@ -349,8 +349,8 @@ if __name__ == "__main__":
             # Eval
             params = train_state.params
             eval_rng = jax.random.PRNGKey(update_count)
-            greedy_state, greedy_obs, _ = create_jax_step(eval_mdp_greedy)
-            sample_state, sample_obs, _ = create_jax_step(eval_mdp_sample)
+            greedy_state, greedy_obs, _, _ = create_jax_step(eval_mdp_greedy)
+            sample_state, sample_obs, _, _ = create_jax_step(eval_mdp_sample)
 
             # Eval stats - track episode returns for completed episodes
             greedy_returns, greedy_dones, greedy_lengths = 0.0, 0, 0
@@ -363,7 +363,7 @@ if __name__ == "__main__":
                 # Greedy eval
                 pi, _ = network.apply(params, greedy_obs)
                 action = jnp.argmax(pi.logits, axis=-1)
-                greedy_state, greedy_obs, g_reward, g_done, _ = greedy_step(greedy_state, action)
+                greedy_state, greedy_obs, g_reward, g_done, _, _ = greedy_step(greedy_state, action)
                 n_done = int(g_done.sum())
                 if n_done > 0:
                     greedy_returns += float((greedy_state["returned_episode_return"] * g_done).sum())
@@ -374,7 +374,7 @@ if __name__ == "__main__":
                 pi, _ = network.apply(params, sample_obs)
                 eval_rng, action_rng = jax.random.split(eval_rng)
                 action = pi.sample(seed=action_rng)
-                sample_state, sample_obs, s_reward, s_done, _ = sample_step(sample_state, action)
+                sample_state, sample_obs, s_reward, s_done, _, _ = sample_step(sample_state, action)
                 n_done = int(s_done.sum())
                 if n_done > 0:
                     sample_returns += float((sample_state["returned_episode_return"] * s_done).sum())
