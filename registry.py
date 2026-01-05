@@ -209,6 +209,7 @@ def _make_gridworld(
     level: str,
     obs_type: str = None,
     max_steps: Optional[int] = None,
+    reward_f=None,
 ) -> MDPSpec:
     """Factory for gridworld MDPs.
 
@@ -217,6 +218,7 @@ def _make_gridworld(
         level: Level name from gridworld_levels registry
         obs_type: Observation type name (default: module's DEFAULT_OBS_TYPE)
         max_steps: Optional time limit (enforced via time_limit wrapper)
+        reward_f: Optional reward function override (default: module.reward_f)
 
     Returns:
         MDPSpec with NESW action interface (4 actions: up/down/left/right)
@@ -252,6 +254,7 @@ def _make_gridworld(
         mdp_module,
         obs_f=ot.obs_f,
         obs_allocator=ot.allocate,
+        reward_f=reward_f,
     )
 
     # Wrap with NESW action interface (4 actions -> positional)
@@ -279,11 +282,11 @@ def _make_gridworld(
     )
 
 
-def _register_gridworld(name: str, level: str, max_steps: int):
+def _register_gridworld(name: str, level: str, max_steps: int, reward_f=None):
     """Register a gridworld MDP with metadata."""
     from envs import gridworld
 
-    register(name, lambda **kw: _make_gridworld(level=level, max_steps=max_steps, **kw))
+    register(name, lambda **kw: _make_gridworld(level=level, max_steps=max_steps, reward_f=reward_f, **kw))
 
     # Store metadata for query functions
     REGISTRY_META[name] = {
@@ -294,6 +297,59 @@ def _register_gridworld(name: str, level: str, max_steps: int):
     }
 
 
+# =============================================================================
+# Gridworld Reward Functions
+# =============================================================================
+
+def _make_reward_goal_only():
+    """Reward function: +1 for goal, 0 otherwise (no lava penalty)."""
+    import warp as wp
+    from envs.gridworld import State, Config
+
+    @wp.kernel
+    def _kernel(state: State, reward: wp.array(dtype=wp.float32), config: Config):
+        i = wp.tid()
+        if state.on_goal[i] != 0:
+            reward[i] = 1.0
+        else:
+            reward[i] = 0.0
+
+    def reward_goal_only_f(state, reward, config):
+        wp.launch(_kernel, dim=config.num_worlds, inputs=[state, reward, config])
+
+    return reward_goal_only_f
+
+
+def _make_reward_lava_penalty():
+    """Reward function: +1 for goal, -1 for lava, 0 otherwise."""
+    import warp as wp
+    from envs.gridworld import State, Config, get_terrain, TERRAIN_LAVA
+
+    @wp.kernel
+    def _kernel(state: State, reward: wp.array(dtype=wp.float32), config: Config):
+        i = wp.tid()
+        px = state.pos.x[i, 0]
+        py = state.pos.y[i, 0]
+        terrain_val = get_terrain(state.terrain, config.grid_width, i, px, py)
+
+        if terrain_val == TERRAIN_LAVA:
+            reward[i] = -1.0
+        elif state.on_goal[i] != 0:
+            reward[i] = 1.0
+        else:
+            reward[i] = 0.0
+
+    def reward_lava_penalty_f(state, reward, config):
+        wp.launch(_kernel, dim=config.num_worlds, inputs=[state, reward, config])
+
+    return reward_lava_penalty_f
+
+
+# Instantiate reward functions
+_reward_goal_only = _make_reward_goal_only()
+_reward_lava_penalty = _make_reward_lava_penalty()
+
+
 # Register gridworld levels as MDPs
 _register_gridworld("gridworld-maze-v0", level="maze_simple", max_steps=100)
 _register_gridworld("gridworld-maze-lava-v0", level="maze_lava", max_steps=100)
@@ -301,7 +357,8 @@ _register_gridworld("gridworld-corridor-v0", level="corridor", max_steps=50)
 _register_gridworld("gridworld-empty-v0", level="empty_8x8", max_steps=100)
 _register_gridworld("gridworld-delayed-v0", level="delayed_goal", max_steps=20)
 _register_gridworld("gridworld-tmaze-v0", level="t_maze", max_steps=20)
-_register_gridworld("gridworld-tmaze-lava-v0", level="t_maze_lava", max_steps=500)
+_register_gridworld("gridworld-tmaze-lava-v0", level="t_maze_lava", max_steps=500, reward_f=_reward_lava_penalty)
+_register_gridworld("gridworld-tmaze-lava-goalonly-v0", level="t_maze_lava", max_steps=500, reward_f=_reward_goal_only)
 _register_gridworld("gridworld-tiny-v0", level="tiny_3x3", max_steps=10)
 
 # Large benchmark levels

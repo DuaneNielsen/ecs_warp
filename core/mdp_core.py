@@ -420,6 +420,8 @@ def validate_module_interface(module: ModuleType):
         dict with module info: {
             'has_info_capture': bool,
             'has_decode_action': bool,
+            'obs_types': list[str],  # available obs type names
+            'default_obs_type': str,  # default obs type name
         }
     """
     errors = []
@@ -443,6 +445,35 @@ def validate_module_interface(module: ModuleType):
             sig_error = _check_signature(func, expected_params, func_name)
             if sig_error:
                 errors.append(sig_error)
+
+    # Required: OBS_TYPES dict of ObsType instances
+    from core.spec import ObsType
+    obs_types = []
+    default_obs_type = None
+    if not hasattr(module, 'OBS_TYPES'):
+        errors.append("Missing OBS_TYPES: dict[str, ObsType]")
+    else:
+        obs_types_dict = getattr(module, 'OBS_TYPES')
+        if not isinstance(obs_types_dict, dict):
+            errors.append("OBS_TYPES must be a dict")
+        elif len(obs_types_dict) == 0:
+            errors.append("OBS_TYPES must contain at least one obs type")
+        else:
+            obs_types = list(obs_types_dict.keys())
+            # Validate each value is an ObsType instance
+            for name, ot in obs_types_dict.items():
+                if not isinstance(ot, ObsType):
+                    errors.append(f"OBS_TYPES['{name}'] must be an ObsType instance, got {type(ot).__name__}")
+
+    # Required: DEFAULT_OBS_TYPE
+    if not hasattr(module, 'DEFAULT_OBS_TYPE'):
+        errors.append("Missing DEFAULT_OBS_TYPE: str (name of default obs type)")
+    else:
+        default_obs_type = getattr(module, 'DEFAULT_OBS_TYPE')
+        if not isinstance(default_obs_type, str):
+            errors.append("DEFAULT_OBS_TYPE must be a string")
+        elif obs_types and default_obs_type not in obs_types:
+            errors.append(f"DEFAULT_OBS_TYPE '{default_obs_type}' not in OBS_TYPES: {obs_types}")
 
     # Optional: action wrapper functions - check signature if present
     has_decode_action = hasattr(module, 'decode_action_f')
@@ -468,6 +499,8 @@ def validate_module_interface(module: ModuleType):
     return {
         'has_info_capture': has_info_capture,
         'has_decode_action': has_decode_action,
+        'obs_types': obs_types,
+        'default_obs_type': default_obs_type,
     }
 
 
@@ -476,6 +509,7 @@ def create_mdp_from_module(
     obs_f=None,
     obs_allocator=None,
     legal_actions_f=None,
+    reward_f=None,
 ):
     """Create an MDP from a module using naming conventions.
 
@@ -502,6 +536,7 @@ def create_mdp_from_module(
         obs_f: Override observation function (default: module.obs_f)
         obs_allocator: Override obs allocator (default: module.Obs.allocate)
         legal_actions_f: Override legal actions function (default: module.legal_actions_f)
+        reward_f: Override reward function (default: module.reward_f)
 
     Automatically adds .clone() method to State and Obs if not present.
 
@@ -539,6 +574,8 @@ def create_mdp_from_module(
         funcs['obs_f'] = obs_f
     if legal_actions_f is not None:
         funcs['legal_actions_f'] = legal_actions_f
+    if reward_f is not None:
+        funcs['reward_f'] = reward_f
 
     # Optional info_capture_f
     info_capture_func = getattr(module, 'info_capture_f', None)
