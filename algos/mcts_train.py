@@ -604,8 +604,14 @@ def train(
     load_path: str = None,
     visualize: str = None,
     eval_envs: int = 4,
+    eval_only: bool = False,
 ):
-    """Main training loop.
+    """Main training/evaluation loop.
+
+    Modes:
+        - Train + eval (default): Train with periodic evaluation
+        - Train only: Set eval_interval=0 to skip periodic eval
+        - Eval only: Set eval_only=True (requires load_path)
 
     Args:
         env_id: Environment ID from registry
@@ -614,14 +620,20 @@ def train(
         max_steps: Maximum steps per trajectory
         max_iters: Number of training iterations
         learning_rate: Adam learning rate
-        eval_interval: Evaluate every N iterations
+        eval_interval: Evaluate every N iterations (0 to disable periodic eval)
         seed: Random seed
         save_path: Path to save final model checkpoint
         load_path: Path to load model checkpoint from
         visualize: Renderer format for visualization (e.g., "gpu", "ascii"). None to disable.
         eval_envs: Number of environments for evaluation/visualization
+        eval_only: If True, only run evaluation (requires load_path)
     """
-    print(f"MCTS Training: {env_id}")
+    # Validate eval_only mode
+    if eval_only and not load_path:
+        raise ValueError("--eval-only requires --load to specify a checkpoint")
+
+    mode = "Eval" if eval_only else "Train"
+    print(f"MCTS {mode}: {env_id}")
     print(f"  num_envs={num_envs}, num_simulations={num_simulations}, max_steps={max_steps}")
     print(f"  max_iters={max_iters}, learning_rate={learning_rate}")
     if load_path:
@@ -656,10 +668,14 @@ def train(
     optimizer = optax.adam(learning_rate)
     opt_state = optimizer.init(params)
 
-    # Create training functions
-    selfplay_fn = make_selfplay(mdp, network, num_simulations, max_steps)
-    selfplay_jit = jax.jit(selfplay_fn)
-    train_step = make_train_step(network, optimizer)
+    # Create training functions (skip if eval_only)
+    selfplay_jit = None
+    train_step = None
+    if not eval_only:
+        selfplay_fn = make_selfplay(mdp, network, num_simulations, max_steps)
+        selfplay_jit = jax.jit(selfplay_fn)
+        train_step = make_train_step(network, optimizer)
+
     evaluate_fn = make_evaluate(mdp, network, num_simulations, max_steps)
 
     # Create visual evaluation if requested
@@ -673,71 +689,89 @@ def train(
 
     # JIT compile
     print("\nCompiling...")
-    t0 = time.time()
-    rng, compile_rng = jax.random.split(rng)
-    _ = selfplay_jit(params, compile_rng)
-    print(f"  Selfplay compilation: {time.time() - t0:.2f}s")
+    if not eval_only:
+        t0 = time.time()
+        rng, compile_rng = jax.random.split(rng)
+        _ = selfplay_jit(params, compile_rng)
+        print(f"  Selfplay compilation: {time.time() - t0:.2f}s")
 
     t0 = time.time()
     rng, eval_rng = jax.random.split(rng)
     _ = evaluate_fn(params, eval_rng)
     print(f"  Evaluate compilation: {time.time() - t0:.2f}s")
 
-    # Training loop
-    print(f"\nTraining for {max_iters} iterations...")
-    for iteration in range(max_iters):
-        # Check if renderer closed
-        if renderer and not renderer.is_running():
-            print("\nRenderer closed, stopping training.")
-            break
+    # Training loop (skip if eval_only)
+    if not eval_only:
+        print(f"\nTraining for {max_iters} iterations...")
+        for iteration in range(max_iters):
+            # Check if renderer closed
+            if renderer and not renderer.is_running():
+                print("\nRenderer closed, stopping training.")
+                break
 
-        iter_start = time.time()
+            iter_start = time.time()
 
-        # Self-play
-        rng, selfplay_rng = jax.random.split(rng)
-        data = selfplay_jit(params, selfplay_rng)
+            # Self-play
+            rng, selfplay_rng = jax.random.split(rng)
+            data = selfplay_jit(params, selfplay_rng)
 
-        # Compute value targets
-        samples = compute_value_targets(data, max_steps)
+            # Compute value targets
+            samples = compute_value_targets(data, max_steps)
 
-        # Train on samples (one gradient step per iteration for simplicity)
-        # Reshape for training: (max_steps * num_envs, ...)
-        flat_samples = jax.tree_util.tree_map(
-            lambda x: x.reshape((-1,) + x.shape[2:]) if x.ndim > 2 else x.reshape(-1),
-            samples
-        )
+            # Train on samples (one gradient step per iteration for simplicity)
+            # Reshape for training: (max_steps * num_envs, ...)
+            flat_samples = jax.tree_util.tree_map(
+                lambda x: x.reshape((-1,) + x.shape[2:]) if x.ndim > 2 else x.reshape(-1),
+                samples
+            )
 
-        params, opt_state, metrics = train_step(params, opt_state, flat_samples)
+            params, opt_state, metrics = train_step(params, opt_state, flat_samples)
 
-        iter_time = time.time() - iter_start
+            iter_time = time.time() - iter_start
 
-        # Logging and evaluation
-        if iteration % eval_interval == 0:
-            rng, eval_rng = jax.random.split(rng)
-            eval_metrics = evaluate_fn(params, eval_rng)
+            # Logging and evaluation (skip if eval_interval=0)
+            if eval_interval > 0 and iteration % eval_interval == 0:
+                rng, eval_rng = jax.random.split(rng)
+                eval_metrics = evaluate_fn(params, eval_rng)
 
-            print(f"Iter {iteration:4d} | "
-                  f"policy_loss={metrics['policy_loss']:.4f} "
-                  f"value_loss={metrics['value_loss']:.4f} | "
-                  f"success={eval_metrics['success_rate']:.2%} "
-                  f"reward={eval_metrics['avg_reward']:.3f} | "
-                  f"{iter_time:.2f}s")
+                print(f"Iter {iteration:4d} | "
+                      f"policy_loss={metrics['policy_loss']:.4f} "
+                      f"value_loss={metrics['value_loss']:.4f} | "
+                      f"success={eval_metrics['success_rate']:.2%} "
+                      f"reward={eval_metrics['avg_reward']:.3f} | "
+                      f"{iter_time:.2f}s")
 
-            # Visual evaluation if enabled
-            if visual_eval_fn and renderer and renderer.is_running():
-                rng, visual_rng = jax.random.split(rng)
-                visual_eval_fn(params, visual_rng, render_delay=0.05)
+                # Visual evaluation if enabled
+                if visual_eval_fn and renderer and renderer.is_running():
+                    rng, visual_rng = jax.random.split(rng)
+                    visual_eval_fn(params, visual_rng, render_delay=0.05)
+            elif eval_interval == 0 and iteration % 10 == 0:
+                # Minimal logging when eval disabled
+                print(f"Iter {iteration:4d} | "
+                      f"policy_loss={metrics['policy_loss']:.4f} "
+                      f"value_loss={metrics['value_loss']:.4f} | "
+                      f"{iter_time:.2f}s")
 
-    print("\nTraining complete!")
+        print("\nTraining complete!")
+
+    # Final evaluation
+    print("\nEvaluation:")
+    rng, eval_rng = jax.random.split(rng)
+    eval_metrics = evaluate_fn(params, eval_rng)
+    print(f"  success={eval_metrics['success_rate']:.2%} reward={eval_metrics['avg_reward']:.3f}")
+
+    # Visual evaluation (run longer in eval_only mode)
+    if visual_eval_fn and renderer and renderer.is_running():
+        num_episodes = 10 if eval_only else 1
+        for ep in range(num_episodes):
+            if not renderer.is_running():
+                break
+            rng, visual_rng = jax.random.split(rng)
+            visual_eval_fn(params, visual_rng, render_delay=0.1 if eval_only else 0.05)
 
     # Close renderer if open
     if renderer:
         renderer.close()
-
-    # Final evaluation
-    rng, eval_rng = jax.random.split(rng)
-    eval_metrics = evaluate_fn(params, eval_rng)
-    print(f"Final: success={eval_metrics['success_rate']:.2%} reward={eval_metrics['avg_reward']:.3f}")
 
     # Save final checkpoint
     if save_path:
@@ -770,13 +804,15 @@ if __name__ == "__main__":
     parser.add_argument("--learning-rate", type=float, default=1e-3,
                         help="Adam learning rate")
     parser.add_argument("--eval-interval", type=int, default=10,
-                        help="Evaluate every N iterations")
+                        help="Evaluate every N iterations (0 to disable periodic eval)")
     parser.add_argument("--seed", type=int, default=0,
                         help="Random seed")
     parser.add_argument("--save", type=str, default=None,
                         help="Path to save final checkpoint (e.g., model.pkl)")
     parser.add_argument("--load", type=str, default=None,
                         help="Path to load checkpoint from")
+    parser.add_argument("--eval-only", action="store_true",
+                        help="Only run evaluation (requires --load)")
     parser.add_argument("--visualize", type=str, default=None,
                         help="Renderer format for visualization (e.g., 'gpu', 'ascii')")
     parser.add_argument("--eval-envs", type=int, default=4,
@@ -794,6 +830,7 @@ if __name__ == "__main__":
         seed=args.seed,
         save_path=args.save,
         load_path=args.load,
+        eval_only=args.eval_only,
         visualize=args.visualize,
         eval_envs=args.eval_envs,
     )
