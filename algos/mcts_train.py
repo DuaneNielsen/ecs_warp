@@ -28,6 +28,45 @@ from core.jax_wrapper import create_jax_step, pytree_to_warp_struct
 
 
 # =============================================================================
+# Checkpoint Save/Load
+# =============================================================================
+
+def save_checkpoint(path: str, params, config: dict):
+    """Save model checkpoint.
+
+    Args:
+        path: File path to save to
+        params: Model parameters (pytree)
+        config: Training config dict
+    """
+    checkpoint = {
+        'params': jax.tree_util.tree_map(np.array, params),  # Convert to numpy
+        'config': config,
+    }
+    with open(path, 'wb') as f:
+        pickle.dump(checkpoint, f)
+    print(f"Saved checkpoint to {path}")
+
+
+def load_checkpoint(path: str):
+    """Load model checkpoint.
+
+    Args:
+        path: File path to load from
+
+    Returns:
+        (params, config) tuple
+    """
+    with open(path, 'rb') as f:
+        checkpoint = pickle.load(f)
+    # Convert numpy arrays back to jax arrays
+    params = jax.tree_util.tree_map(jnp.array, checkpoint['params'])
+    config = checkpoint['config']
+    print(f"Loaded checkpoint from {path}")
+    return params, config
+
+
+# =============================================================================
 # Network Architecture
 # =============================================================================
 
@@ -562,6 +601,7 @@ def train(
     eval_interval: int = 10,
     seed: int = 0,
     save_path: str = None,
+    load_path: str = None,
     visualize: str = None,
     eval_envs: int = 4,
 ):
@@ -576,13 +616,18 @@ def train(
         learning_rate: Adam learning rate
         eval_interval: Evaluate every N iterations
         seed: Random seed
-        save_path: Path to save model checkpoints
+        save_path: Path to save final model checkpoint
+        load_path: Path to load model checkpoint from
         visualize: Renderer format for visualization (e.g., "gpu", "ascii"). None to disable.
         eval_envs: Number of environments for evaluation/visualization
     """
     print(f"MCTS Training: {env_id}")
     print(f"  num_envs={num_envs}, num_simulations={num_simulations}, max_steps={max_steps}")
     print(f"  max_iters={max_iters}, learning_rate={learning_rate}")
+    if load_path:
+        print(f"  loading from: {load_path}")
+    if save_path:
+        print(f"  saving to: {save_path}")
     if visualize:
         print(f"  visualization={visualize} ({eval_envs} envs)")
 
@@ -599,7 +644,13 @@ def train(
     network = PolicyValueNet(action_dim=num_actions)
     rng, init_rng = jax.random.split(rng)
     dummy_obs = jnp.zeros((num_envs, obs_dim))
-    params = network.init(init_rng, dummy_obs)
+
+    # Load or initialize params
+    if load_path:
+        params, loaded_config = load_checkpoint(load_path)
+        print(f"  loaded config: {loaded_config}")
+    else:
+        params = network.init(init_rng, dummy_obs)
 
     # Create optimizer
     optimizer = optax.adam(learning_rate)
@@ -677,22 +728,6 @@ def train(
                 rng, visual_rng = jax.random.split(rng)
                 visual_eval_fn(params, visual_rng, render_delay=0.05)
 
-            # Save checkpoint
-            if save_path:
-                ckpt = {
-                    'params': params,
-                    'opt_state': opt_state,
-                    'iteration': iteration,
-                    'config': {
-                        'env_id': env_id,
-                        'num_envs': num_envs,
-                        'num_simulations': num_simulations,
-                        'max_steps': max_steps,
-                    }
-                }
-                with open(f"{save_path}_iter{iteration:04d}.pkl", 'wb') as f:
-                    pickle.dump(ckpt, f)
-
     print("\nTraining complete!")
 
     # Close renderer if open
@@ -703,6 +738,17 @@ def train(
     rng, eval_rng = jax.random.split(rng)
     eval_metrics = evaluate_fn(params, eval_rng)
     print(f"Final: success={eval_metrics['success_rate']:.2%} reward={eval_metrics['avg_reward']:.3f}")
+
+    # Save final checkpoint
+    if save_path:
+        config = {
+            'env_id': env_id,
+            'num_actions': num_actions,
+            'obs_dim': obs_dim,
+            'num_simulations': num_simulations,
+            'max_steps': max_steps,
+        }
+        save_checkpoint(save_path, params, config)
 
     return params
 
@@ -727,8 +773,10 @@ if __name__ == "__main__":
                         help="Evaluate every N iterations")
     parser.add_argument("--seed", type=int, default=0,
                         help="Random seed")
-    parser.add_argument("--save-path", type=str, default=None,
-                        help="Path to save checkpoints")
+    parser.add_argument("--save", type=str, default=None,
+                        help="Path to save final checkpoint (e.g., model.pkl)")
+    parser.add_argument("--load", type=str, default=None,
+                        help="Path to load checkpoint from")
     parser.add_argument("--visualize", type=str, default=None,
                         help="Renderer format for visualization (e.g., 'gpu', 'ascii')")
     parser.add_argument("--eval-envs", type=int, default=4,
@@ -744,7 +792,8 @@ if __name__ == "__main__":
         learning_rate=args.learning_rate,
         eval_interval=args.eval_interval,
         seed=args.seed,
-        save_path=args.save_path,
+        save_path=args.save,
+        load_path=args.load,
         visualize=args.visualize,
         eval_envs=args.eval_envs,
     )
