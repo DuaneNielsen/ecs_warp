@@ -760,7 +760,7 @@ def train(
                       f"loss: p={metrics['policy_loss']:.3f} v={metrics['value_loss']:.3f} ent={metrics['entropy']:.2f} | "
                       f"eval: r={eval_metrics['avg_return']:.2f} len={eval_metrics['avg_length']:.1f} n={int(eval_metrics['num_episodes'])} | "
                       f"sp: r={sp_avg_return:.2f} len={sp_avg_len:.1f} n={int(num_episodes)} | "
-                      f"{iter_time:.2f}s")
+                      f"{iter_time:.1f}s/iter")
 
                 # Visual evaluation if enabled
                 if visual_eval_fn and renderer and renderer.is_running():
@@ -771,7 +771,7 @@ def train(
                 print(f"Iter {iteration:4d} | "
                       f"loss: p={metrics['policy_loss']:.3f} v={metrics['value_loss']:.3f} ent={metrics['entropy']:.2f} | "
                       f"sp: r={sp_avg_return:.2f} len={sp_avg_len:.1f} n={int(num_episodes)} | "
-                      f"{iter_time:.2f}s")
+                      f"{iter_time:.1f}s/iter")
 
         print("\nTraining complete!")
 
