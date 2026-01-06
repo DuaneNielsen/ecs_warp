@@ -846,6 +846,11 @@ def legal_actions_f(state, action_mask, config):
               inputs=[state, config, action_mask])
 
 
+def legal_actions_noop_f(state, action_mask, config):
+    """No-op legal actions - use when wrapping with a different action space."""
+    pass
+
+
 # =============================================================================
 # NESW Action Space Wrapper Functions
 # =============================================================================

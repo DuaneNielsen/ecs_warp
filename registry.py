@@ -250,11 +250,13 @@ def _make_gridworld(
     ot = gridworld.OBS_TYPES[obs_type_name].bind(config)
 
     # Create inner MDP with positional actions
+    # Use noop for inner legal_actions since wrapper will compute its own
     inner_init, inner_step = create_mdp_from_module(
         mdp_module,
         obs_f=ot.obs_f,
         obs_allocator=ot.allocate,
         reward_f=reward_f,
+        legal_actions_f=gridworld.legal_actions_noop_f,
     )
 
     # Wrap with NESW action interface (4 actions -> positional)
