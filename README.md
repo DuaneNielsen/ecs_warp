@@ -2,7 +2,71 @@
 
 GPU-accelerated environments for reinforcement learning using NVIDIA Warp.
 
-## DESIGN PRINCIPLES
+## Quick Start
+
+```python
+from registry import make
+from core.jax_wrapper import create_jax_step
+
+# Create environment
+mdp = make("gridworld-tmaze-lava-v0", num_envs=64)
+
+# Get JAX-compatible step function
+state, obs, action_mask, step_fn = create_jax_step(mdp)
+
+# Step the environment
+action = jnp.zeros(64, dtype=jnp.int32)  # All agents go North
+new_state, new_obs, reward, done, returned_returns, new_action_mask = step_fn(state, obs, action)
+```
+
+## Available Environments
+
+```python
+from registry import list_mdps
+print(list_mdps())
+```
+
+- `gridworld-maze-v0` - Simple maze navigation
+- `gridworld-tmaze-v0` - T-maze with goal at one end
+- `gridworld-tmaze-lava-v0` - T-maze with lava penalty and goal reward
+- `gridworld-tmaze-lava-goalonly-v0` - T-maze with goal reward only (for PPO)
+- `gridworld-empty-v0`, `gridworld-corridor-v0`, `gridworld-delayed-v0`
+- Size variants: `gridworld-32x32-v0` through `gridworld-512x512-v0`
+
+## Training Algorithms
+
+### PPO
+
+```bash
+uv run python algos/ppo.py
+```
+
+### MCTS (AlphaZero-style)
+
+```bash
+uv run python algos/mcts_train.py --env gridworld-tmaze-lava-v0 --num-envs 64
+```
+
+See `algos/benchmarks.md` for training results.
+
+## Project Structure
+
+```
+algos/              # Training algorithms (PPO, MCTS)
+core/               # MDP framework
+  mdp_core.py       # MDP factory: create_mdp_from_module, wrap_action_space
+  jax_wrapper.py    # JAX integration: create_jax_step, WarpEnvWrapper
+  mdp_wrappers.py   # Wrappers: time_limit
+  spec.py           # Observation and action specs
+envs/               # Environments
+  gridworld.py      # Vectorized gridworld implementation
+  gridworld_levels.py  # Level registry
+  gridworld_render.py  # ASCII rendering
+  gridworld_gpu_render.py  # GPU rendering
+registry.py         # MDP registry: make(), register(), list_mdps()
+```
+
+## Design Principles
 
 ### 1. Stateless, Clean Separation Between Data and Functions
 
@@ -14,10 +78,10 @@ class State:
     pos: wp.array(dtype=wp.vec2i)
     terrain: wp.array(dtype=wp.int32)
 
-def transition(state, action, config):
+def transition_f(state, action, config):
     wp.launch(move_kernel, ...)  # Modifies state in place
 
-def reward(state, reward_buf, config):
+def reward_f(state, reward, config):
     wp.launch(reward_kernel, ...)  # Pure function of state
 ```
 
@@ -40,46 +104,37 @@ state_copy = state.clone()     # Deep copy - user's responsibility
 step(state, action, ...)       # Only mutates original
 ```
 
-Clone is automatically added to State, Obs, and Info structs. It deep-copies all arrays, including nested structs.
+### 3. JAX Integration
 
-### 3. ECS Design with SoA Data Layout
-
-Structure of Arrays (SoA) with world dimension first:
-
-```
-# Array shapes: (num_worlds, ...)
-state.pos       # (num_worlds,) of vec2i
-state.terrain   # (num_worlds, grid_size) of int32
-state.goals     # (num_worlds, max_goals) of vec2i
-```
-
-Enables coalesced GPU memory access across parallel worlds.
-
-### 4. Rendering is a Separate Concern
-
-Rendering is decoupled from simulation. Can be based on state or observations:
+The `create_jax_step` function wraps Warp MDPs for use with JAX:
 
 ```python
-# Option A: Render from state (full fidelity)
-render(state, config)
+from core.jax_wrapper import create_jax_step
 
-# Option B: Render from observations (agent's view)
-render_obs(obs_buf, config)
+state, obs, action_mask, step_fn = create_jax_step(mdp)
+
+# Compatible with jax.lax.scan
+def scan_step(carry, _):
+    state, obs = carry
+    new_state, new_obs, reward, done, returns, mask = step_fn(state, obs, action)
+    return (new_state, new_obs), (reward, done)
+
+final_carry, outputs = jax.lax.scan(scan_step, (state, obs), None, length=100)
 ```
 
-Simulation runs without rendering. Rendering is optional visualization layer.
+Observations flow through the step function to support MCTS tree search with JAX's copy-on-write semantics.
 
-### 5. MDP Functions are Separate, Stateless Concerns
+### 4. MDP Functions are Separate, Stateless Concerns
 
 Each MDP component is an independent stateless function:
 
 ```
-transition(state, action, config)         # S x A -> S'
-reward(state, reward_buf, config)         # S -> R
-termination(state, done_buf, config)      # S -> {0,1}
-obs(state, obs_buf, config)               # S -> O
-legal_actions(state, action_mask, config) # S -> valid actions
-reset(reset_flags, state, config)         # Reset flagged worlds
+transition_f(state, action, config)         # S x A -> S'
+reward_f(state, reward, config)             # S -> R
+termination_f(state, done, config)          # S -> {0,1}
+obs_f(state, obs, config)                   # S -> O
+legal_actions_f(state, action_mask, config) # S -> valid actions
+reset_f(reset_flags, state, config)         # Reset flagged worlds
 ```
 
 Compose via `create_mdp_from_module`:
@@ -94,28 +149,6 @@ Wrap to extend behavior:
 wrapped = time_limit(gridworld, max_steps=1000)
 init, step = create_mdp_from_module(wrapped)
 ```
-
-### 6. Actions and Legal Action Masks
-
-Actions are always arrays. The `legal_actions` function computes valid actions from state.
-
-**Discrete actions**: `int32` array, one-hot mask
-```python
-# action_mask: (num_worlds, num_actions) int32
-# Values: 1 = legal, 0 = illegal
-[[1, 0, 1, 1]]  # action 1 is blocked
-```
-
-**Continuous actions**: `float32` array, all ones
-```python
-# action_mask: (num_worlds, action_dim) float32
-# Values: all 1.0, meaning [-1, 1] valid for each dimension
-[[1.0, 1.0, 1.0]]  # 3D continuous action, all dims valid
-```
-
-The dtype encodes the action type:
-- `int32` → discrete (mask is 0/1)
-- `float32` → continuous (always [-1, 1], environment scales internally)
 
 ## MDP Module Interface
 
@@ -134,48 +167,22 @@ Modules must conform to this interface for `create_mdp_from_module`:
 
 | Function | Signature |
 |----------|-----------|
-| transition | `(state, action, config)` |
-| reward | `(state, reward_buf, config)` |
-| termination | `(state, done_buf, config)` |
-| reset | `(reset_flags, state, config)` |
-| obs | `(state, obs_buf, config)` |
-| legal_actions | `(state, action_mask, config)` |
+| transition_f | `(state, action, config)` |
+| reward_f | `(state, reward, config)` |
+| termination_f | `(state, done, config)` |
+| reset_f | `(reset_flags, state, config)` |
+| obs_f | `(state, obs, config)` |
+| legal_actions_f | `(state, action_mask, config)` |
 
 ### Optional Functions
 
 | Function | Signature |
 |----------|-----------|
-| info_capture | `(done_buf, state, info, config)` |
-| decode_action | `(action, state, config)` |
+| info_capture_f | `(done, state, info, config)` |
+| decode_action_f | `(action, state, config)` |
 
-### Action Space Wrapper
+## Benchmarks
 
-Use `wrap_action_space()` to remap action representations without changing game logic:
+See `envs/benchmarks.md` for environment performance and `algos/benchmarks.md` for training results.
 
-```python
-# Inner MDP uses target positions as actions
-inner_mdp = create_mdp_from_module(gridworld_positions)
-
-# Wrap with NESW action interface
-wrapped_mdp = wrap_action_space(
-    inner_mdp,
-    decode_action=nesw_to_position,
-    legal_actions=compute_nesw_legal_actions,
-)
-```
-
-See `docs/action_space.md` for the composable action space pattern.
-
-## MDP Registry
-
-Standard experiment configurations packaged as ready-to-use MDPs.
-
-```python
-from registry import register, make, list_mdps
-
-# Create MDP by name
-env = make("gridworld-maze-v0", num_envs=64)
-
-# List available
-print(list_mdps())
-```
+Peak throughput: **9M world-steps/sec** (raw Warp), **1.5M world-steps/sec** (JAX wrapper).
