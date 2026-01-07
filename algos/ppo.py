@@ -13,6 +13,7 @@ os.environ["XLA_FLAGS"] = os.environ.get("XLA_FLAGS", "") + " --xla_gpu_enable_c
 # Suppress CUDA executor interconnect warnings
 os.environ["TF_CPP_MIN_LOG_LEVEL"] = "2"
 
+import pickle
 import jax
 import jax.numpy as jnp
 import flax.linen as nn
@@ -25,6 +26,27 @@ import distrax
 
 from registry import make
 from core.jax_wrapper import create_jax_step, pytree_to_warp_struct
+
+
+def save_checkpoint(path: str, params, config: dict):
+    """Save model checkpoint."""
+    checkpoint = {
+        'params': jax.tree_util.tree_map(np.array, params),
+        'config': config,
+    }
+    with open(path, 'wb') as f:
+        pickle.dump(checkpoint, f)
+    print(f"Saved checkpoint to {path}")
+
+
+def load_checkpoint(path: str):
+    """Load model checkpoint."""
+    with open(path, 'rb') as f:
+        checkpoint = pickle.load(f)
+    params = jax.tree_util.tree_map(jnp.array, checkpoint['params'])
+    config = checkpoint['config']
+    print(f"Loaded checkpoint from {path}")
+    return params, config
 
 
 class ActorCritic(nn.Module):
@@ -164,7 +186,7 @@ def make_ppo(config, mdp):
             state, obs, rng = carry
             rng, action_rng = jax.random.split(rng)
             action, value, log_prob = get_action_and_value(params, obs, action_rng)
-            new_state, next_obs, reward, done, returned_returns, _ = env_step(state, action)
+            new_state, next_obs, reward, done, returned_returns, _ = env_step(state, obs, action)
             transition = {
                 "obs": obs,
                 "action": action,
@@ -255,7 +277,6 @@ DEFAULTS = dict(
     eval_steps=200,
     seed=0,
     no_eval=False,
-    render=False,
 )
 
 
@@ -267,6 +288,14 @@ def parse_args():
             p.add_argument(f"--{k.replace('_', '-')}", action="store_true", default=v)
         else:
             p.add_argument(f"--{k.replace('_', '-')}", type=type(v), default=v)
+    p.add_argument("--render", type=str, default=None, metavar="TYPE",
+                   help="Renderer type: gpu, ascii (default: disabled)")
+    p.add_argument("--save", type=str, default=None, metavar="PATH",
+                   help="Path to save final checkpoint")
+    p.add_argument("--load", type=str, default=None, metavar="PATH",
+                   help="Path to load checkpoint from")
+    p.add_argument("--eval-only", action="store_true",
+                   help="Run evaluation only (requires --load)")
     return p.parse_args()
 
 
@@ -275,6 +304,11 @@ if __name__ == "__main__":
 
     args = parse_args()
     config = vars(args)
+
+    # Validate args
+    if config["eval_only"] and not config["load"]:
+        print("Error: --eval-only requires --load")
+        sys.exit(1)
 
     os.environ.setdefault("JAX_COMPILATION_CACHE_DIR", "/tmp/jax_cache")
     jax.config.update("jax_compilation_cache_dir", "/tmp/jax_cache")
@@ -290,18 +324,101 @@ if __name__ == "__main__":
     num_updates = int(config["total_timesteps"] // config["num_steps"] // config["num_envs"])
     train_interval = config["train_interval"]
 
-    print(f"PPO Training: {config['num_envs']} envs, {num_updates} updates")
-    print(f"Eval every {train_interval} updates")
-
     # Initialize
     train_state, env_state, obs, rng = init_fn(rng)
+
+    # Load checkpoint if specified
+    if config["load"]:
+        loaded_params, loaded_config = load_checkpoint(config["load"])
+        train_state = train_state.replace(params=loaded_params)
+        print(f"Loaded model trained on: {loaded_config.get('env', 'unknown')}")
+
     update_count = 0
     total_timesteps = 0
     t_start = time_module.time()
     steps_per_update = config["num_steps"] * config["num_envs"]
+    render_type = config["render"]  # None, "gpu", or "ascii"
 
-    if config["no_eval"]:
+    if config["eval_only"]:
+        # Eval-only mode
+        print(f"PPO Eval-only mode: {config['env']}")
+
+        eval_mdp_greedy = make(config["env"], num_envs=4)
+        eval_mdp_sample = make(config["env"], num_envs=4)
+        _, _, _, greedy_step = create_jax_step(eval_mdp_greedy)
+        _, _, _, sample_step = create_jax_step(eval_mdp_sample)
+
+        renderer_greedy, renderer_sample = None, None
+        viz_greedy, viz_sample = None, None
+        if render_type:
+            renderer_greedy = eval_mdp_greedy.create_renderer(render_type, tile_size=32, grid_cols=2, title="Eval (Greedy)")
+            renderer_sample = eval_mdp_sample.create_renderer(render_type, tile_size=32, grid_cols=2, title="Eval (Sample)")
+            viz_greedy = eval_mdp_greedy.init(eval_mdp_greedy.config)[0]
+            viz_sample = eval_mdp_sample.init(eval_mdp_sample.config)[0]
+
+        def renderers_running():
+            if not render_type:
+                return True
+            return renderer_greedy.is_running() and renderer_sample.is_running()
+
+        params = train_state.params
+        eval_rng = jax.random.PRNGKey(config["seed"])
+        greedy_state, greedy_obs, _, _ = create_jax_step(eval_mdp_greedy)
+        sample_state, sample_obs, _, _ = create_jax_step(eval_mdp_sample)
+
+        greedy_returns, greedy_dones, greedy_lengths = 0.0, 0, 0
+        sample_returns, sample_dones, sample_lengths = 0.0, 0, 0
+
+        step_count = 0
+        while renderers_running():
+            # Greedy eval
+            pi, _ = network.apply(params, greedy_obs)
+            action = jnp.argmax(pi.logits, axis=-1)
+            greedy_state, greedy_obs, g_reward, g_done, _, _ = greedy_step(greedy_state, greedy_obs, action)
+            n_done = int(g_done.sum())
+            if n_done > 0:
+                greedy_returns += float((greedy_state["returned_episode_return"] * g_done).sum())
+                greedy_lengths += int((greedy_state["returned_episode_length"] * g_done).sum())
+            greedy_dones += n_done
+
+            # Sample eval
+            pi, _ = network.apply(params, sample_obs)
+            eval_rng, action_rng = jax.random.split(eval_rng)
+            action = pi.sample(seed=action_rng)
+            sample_state, sample_obs, s_reward, s_done, _, _ = sample_step(sample_state, sample_obs, action)
+            n_done = int(s_done.sum())
+            if n_done > 0:
+                sample_returns += float((sample_state["returned_episode_return"] * s_done).sum())
+                sample_lengths += int((sample_state["returned_episode_length"] * s_done).sum())
+            sample_dones += n_done
+
+            if render_type:
+                pytree_to_warp_struct(greedy_state, viz_greedy)
+                pytree_to_warp_struct(sample_state, viz_sample)
+                wp.synchronize()
+                renderer_greedy.render(viz_greedy)
+                renderer_sample.render(viz_sample)
+                time_module.sleep(0.03)
+
+            step_count += 1
+            if step_count % 200 == 0:
+                g_avg_r = greedy_returns / max(1, greedy_dones)
+                s_avg_r = sample_returns / max(1, sample_dones)
+                g_avg_l = greedy_lengths / max(1, greedy_dones)
+                s_avg_l = sample_lengths / max(1, sample_dones)
+                print(f"  Eval: greedy={greedy_dones} eps, r={g_avg_r:.2f}, len={g_avg_l:.1f} | sample={sample_dones} eps, r={s_avg_r:.2f}, len={s_avg_l:.1f}")
+
+        if render_type:
+            renderer_greedy.close()
+            renderer_sample.close()
+
+        g_avg_r = greedy_returns / max(1, greedy_dones)
+        s_avg_r = sample_returns / max(1, sample_dones)
+        print(f"\nFinal: greedy r={g_avg_r:.2f} ({greedy_dones} eps) | sample r={s_avg_r:.2f} ({sample_dones} eps)")
+
+    elif config["no_eval"]:
         # Training only, no visualization
+        print(f"PPO Training: {config['num_envs']} envs, {num_updates} updates")
         while update_count < num_updates:
             t0 = time_module.time()
             for _ in range(min(train_interval, num_updates - update_count)):
@@ -313,24 +430,32 @@ if __name__ == "__main__":
             elapsed_total = time_module.time() - t_start
             sps = (train_interval * steps_per_update) / elapsed_interval
             print(f"[{elapsed_total:.0f}s] Steps {total_timesteps:,} | r={float(mean_return):.2f} ent={float(entropy):.3f} vl={float(v_loss):.3f} pl={float(p_loss):.3f} ({sps:.0f} sps)")
+
+        if config["save"]:
+            save_checkpoint(config["save"], train_state.params, config)
+
+        print(f"\nDone: {total_timesteps:,} steps, {update_count} updates in {time_module.time()-t_start:.1f}s")
+
     else:
-        # Create eval MDPs
+        # Training with eval
+        print(f"PPO Training: {config['num_envs']} envs, {num_updates} updates")
+        print(f"Eval every {train_interval} updates")
+
         eval_mdp_greedy = make(config["env"], num_envs=4)
         eval_mdp_sample = make(config["env"], num_envs=4)
         _, _, _, greedy_step = create_jax_step(eval_mdp_greedy)
         _, _, _, sample_step = create_jax_step(eval_mdp_sample)
 
-        # Optional renderers
         renderer_greedy, renderer_sample = None, None
         viz_greedy, viz_sample = None, None
-        if config["render"]:
-            renderer_greedy = eval_mdp_greedy.create_renderer("gpu", tile_size=32, grid_cols=2, title="Eval (Greedy)")
-            renderer_sample = eval_mdp_sample.create_renderer("gpu", tile_size=32, grid_cols=2, title="Eval (Sample)")
+        if render_type:
+            renderer_greedy = eval_mdp_greedy.create_renderer(render_type, tile_size=32, grid_cols=2, title="Eval (Greedy)")
+            renderer_sample = eval_mdp_sample.create_renderer(render_type, tile_size=32, grid_cols=2, title="Eval (Sample)")
             viz_greedy = eval_mdp_greedy.init(eval_mdp_greedy.config)[0]
             viz_sample = eval_mdp_sample.init(eval_mdp_sample.config)[0]
 
         def renderers_running():
-            if not config["render"]:
+            if not render_type:
                 return True
             return renderer_greedy.is_running() and renderer_sample.is_running()
 
@@ -352,7 +477,6 @@ if __name__ == "__main__":
             greedy_state, greedy_obs, _, _ = create_jax_step(eval_mdp_greedy)
             sample_state, sample_obs, _, _ = create_jax_step(eval_mdp_sample)
 
-            # Eval stats - track episode returns for completed episodes
             greedy_returns, greedy_dones, greedy_lengths = 0.0, 0, 0
             sample_returns, sample_dones, sample_lengths = 0.0, 0, 0
 
@@ -363,7 +487,7 @@ if __name__ == "__main__":
                 # Greedy eval
                 pi, _ = network.apply(params, greedy_obs)
                 action = jnp.argmax(pi.logits, axis=-1)
-                greedy_state, greedy_obs, g_reward, g_done, _, _ = greedy_step(greedy_state, action)
+                greedy_state, greedy_obs, g_reward, g_done, _, _ = greedy_step(greedy_state, greedy_obs, action)
                 n_done = int(g_done.sum())
                 if n_done > 0:
                     greedy_returns += float((greedy_state["returned_episode_return"] * g_done).sum())
@@ -374,15 +498,14 @@ if __name__ == "__main__":
                 pi, _ = network.apply(params, sample_obs)
                 eval_rng, action_rng = jax.random.split(eval_rng)
                 action = pi.sample(seed=action_rng)
-                sample_state, sample_obs, s_reward, s_done, _, _ = sample_step(sample_state, action)
+                sample_state, sample_obs, s_reward, s_done, _, _ = sample_step(sample_state, sample_obs, action)
                 n_done = int(s_done.sum())
                 if n_done > 0:
                     sample_returns += float((sample_state["returned_episode_return"] * s_done).sum())
                     sample_lengths += int((sample_state["returned_episode_length"] * s_done).sum())
                 sample_dones += n_done
 
-                # Render if enabled
-                if config["render"]:
+                if render_type:
                     pytree_to_warp_struct(greedy_state, viz_greedy)
                     pytree_to_warp_struct(sample_state, viz_sample)
                     wp.synchronize()
@@ -390,18 +513,20 @@ if __name__ == "__main__":
                     renderer_sample.render(viz_sample)
                     time_module.sleep(0.03)
 
-            # Print eval summary - mean return per completed episode
             g_avg_r = greedy_returns / max(1, greedy_dones)
             s_avg_r = sample_returns / max(1, sample_dones)
             g_avg_l = greedy_lengths / max(1, greedy_dones)
             s_avg_l = sample_lengths / max(1, sample_dones)
             print(f"  Eval: greedy={greedy_dones} eps, r={g_avg_r:.2f}, len={g_avg_l:.1f} | sample={sample_dones} eps, r={s_avg_r:.2f}, len={s_avg_l:.1f}")
 
-        if config["render"]:
+        if render_type:
             renderer_greedy.close()
             renderer_sample.close()
 
-    print(f"\nDone: {total_timesteps:,} steps, {update_count} updates in {time_module.time()-t_start:.1f}s")
+        if config["save"]:
+            save_checkpoint(config["save"], train_state.params, config)
+
+        print(f"\nDone: {total_timesteps:,} steps, {update_count} updates in {time_module.time()-t_start:.1f}s")
 
     wp.synchronize()
     jax.clear_caches()

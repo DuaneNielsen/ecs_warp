@@ -131,13 +131,13 @@ def make_recurrent_fn(env_step, network, gamma=0.99):
     """
     def recurrent_fn(params, rng, action, embedding):
         """MCTX recurrent function - steps the environment."""
-        state = embedding
+        state, obs = embedding
 
-        # Step the environment
-        new_state, obs, reward, done, _, action_mask = env_step(state, action)
+        # Step the environment (obs flows through for correct branching)
+        new_state, new_obs, reward, done, _, action_mask = env_step(state, obs, action)
 
         # Get policy/value for new state
-        logits, value = network.apply(params, obs)
+        logits, value = network.apply(params, new_obs)
 
         # Logit normalization
         logits = logits - jnp.max(logits, axis=-1, keepdims=True)
@@ -159,7 +159,7 @@ def make_recurrent_fn(env_step, network, gamma=0.99):
             value=value,
         )
 
-        return recurrent_output, new_state
+        return recurrent_output, (new_state, new_obs)
 
     return recurrent_fn
 
@@ -181,13 +181,13 @@ def make_auto_reset(mdp):
     """
     initial_state, initial_obs, initial_action_mask, env_step = create_jax_step(mdp)
 
-    def auto_reset_step(state, action):
+    def auto_reset_step(state, obs, action):
         """Step with auto-reset on termination."""
-        new_state, obs, reward, done, returned_returns, action_mask = env_step(state, action)
+        new_state, new_obs, reward, done, returned_returns, action_mask = env_step(state, obs, action)
 
         # The MDP already handles auto-reset internally via reset_f(done, state, config)
         # So we just need to return the new state directly
-        return new_state, obs, reward, done, returned_returns, action_mask
+        return new_state, new_obs, reward, done, returned_returns, action_mask
 
     return initial_state, initial_obs, initial_action_mask, auto_reset_step
 
@@ -235,11 +235,11 @@ def make_selfplay(mdp, network, num_simulations=32, max_steps=100, gamma=0.99):
             legal_mask = action_mask.astype(jnp.bool_)
             logits = jnp.where(legal_mask, logits, jnp.finfo(logits.dtype).min)
 
-            # Create root node
+            # Create root node - embedding includes (state, obs) for correct branching
             root = mctx.RootFnOutput(
                 prior_logits=logits,
                 value=value,
-                embedding=state,
+                embedding=(state, obs),
             )
 
             # Run Gumbel MuZero MCTS
@@ -258,8 +258,8 @@ def make_selfplay(mdp, network, num_simulations=32, max_steps=100, gamma=0.99):
             # Sample action from action_weights
             action = jax.random.categorical(rng_action, jnp.log(policy_output.action_weights + 1e-8), axis=-1)
 
-            # Step environment
-            new_state, new_obs, reward, done, _, new_action_mask = env_step(state, action)
+            # Step environment (obs flows through)
+            new_state, new_obs, reward, done, _, new_action_mask = env_step(state, obs, action)
 
             # Compute discount
             discount = gamma * (1.0 - done)
@@ -435,10 +435,11 @@ def make_evaluate(mdp, network, num_simulations=32, max_steps=100, gamma=0.99):
             legal_mask = action_mask.astype(jnp.bool_)
             logits = jnp.where(legal_mask, logits, jnp.finfo(logits.dtype).min)
 
+            # Embedding includes (state, obs) for correct branching
             root = mctx.RootFnOutput(
                 prior_logits=logits,
                 value=value,
-                embedding=state,
+                embedding=(state, obs),
             )
 
             # Run MCTS (use standard muzero for evaluation, more deterministic)
@@ -455,8 +456,8 @@ def make_evaluate(mdp, network, num_simulations=32, max_steps=100, gamma=0.99):
             # Take argmax action (deterministic)
             action = policy_output.action
 
-            # Step environment
-            new_state, new_obs, reward, done, _, new_action_mask = env_step(state, action)
+            # Step environment (obs flows through)
+            new_state, new_obs, reward, done, _, new_action_mask = env_step(state, obs, action)
 
             # Collect episode stats from LogWrapper (returned_episode_return updated on done)
             returned_return = new_state['returned_episode_return']
@@ -518,10 +519,11 @@ def make_visual_evaluate(mdp, network, num_simulations=32, max_steps=100, gamma=
         legal_mask = action_mask.astype(jnp.bool_)
         logits = jnp.where(legal_mask, logits, jnp.finfo(logits.dtype).min)
 
+        # Embedding includes (state, obs) for correct branching
         root = mctx.RootFnOutput(
             prior_logits=logits,
             value=value,
-            embedding=state,
+            embedding=(state, obs),
         )
 
         # Run MCTS
@@ -536,7 +538,7 @@ def make_visual_evaluate(mdp, network, num_simulations=32, max_steps=100, gamma=
         )
 
         action = policy_output.action
-        new_state, new_obs, reward, done, _, new_action_mask = env_step(state, action)
+        new_state, new_obs, reward, done, _, new_action_mask = env_step(state, obs, action)
 
         return new_state, new_obs, new_action_mask, reward, done
 

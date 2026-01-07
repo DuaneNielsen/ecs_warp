@@ -159,6 +159,7 @@ class State:
     spawn: Positions
     goals: Positions
     on_goal: wp.array(dtype=wp.int32)  # computed each step
+    prev_flat_obs_idx: wp.array(dtype=wp.int32)  # tracks one-hot index for flat obs O(1) update
 
     @staticmethod
     def allocate(config: Config) -> 'State':
@@ -170,6 +171,7 @@ class State:
         state.spawn = Positions.allocate(config.num_worlds)
         state.goals = Positions.allocate(config.num_worlds, config.max_goals)
         state.on_goal = wp.zeros(config.num_worlds, dtype=wp.int32)
+        state.prev_flat_obs_idx = wp.full(config.num_worlds, -1, dtype=wp.int32)
         return state
 
 
@@ -397,17 +399,27 @@ def obs_system(state: State, config: Config, obs: Obs):
 
 @wp.kernel
 def obs_flat_system(state: State, config: Config, obs: wp.array2d(dtype=wp.float32)):
-    """System: Generate one-hot position encoding."""
+    """System: Generate one-hot position encoding.
+
+    O(1) update: clears only previous position, sets new position.
+    Safe for MCTS because obs flows through jax_callable as input/output,
+    so each branch gets its own copy via JAX copy-on-write.
+    """
     i = wp.tid()
-    grid_size = config.grid_width * config.grid_height
-    # Clear entire one-hot array (required for MCTS which shares obs buffer)
-    for j in range(grid_size):
-        obs[i, j] = 0.0
+
+    # Clear previous position (if valid)
+    old_idx = state.prev_flat_obs_idx[i]
+    if old_idx >= 0:
+        obs[i, old_idx] = 0.0
+
     # Set one-hot at current position
     x = state.pos.x[i, 0]
     y = state.pos.y[i, 0]
-    idx = y * config.grid_width + x
-    obs[i, idx] = 1.0
+    new_idx = y * config.grid_width + x
+    obs[i, new_idx] = 1.0
+
+    # Track for next call
+    state.prev_flat_obs_idx[i] = new_idx
 
 
 @wp.kernel

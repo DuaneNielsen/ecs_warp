@@ -316,9 +316,11 @@ def build_scannable_mdp_step(
         copy_state_out.append(f"    wp.copy({name}_out, state.{accessor})")
 
     # Generate function with action input and obs/reward/done/action_mask outputs
+    # obs_in flows through to restore parent state's observation (enables MCTS branching)
     func_code = f'''
 def step_func(
     action_in: wp.array(dtype=wp.int32),
+    obs_in: wp.array2d(dtype=wp.float32),
 {chr(10).join(state_input_params)}
 {chr(10).join(state_output_params)}
     obs_out: wp.array2d(dtype=wp.float32),
@@ -327,6 +329,9 @@ def step_func(
     returned_returns_out: wp.array(dtype=wp.float32),
     action_mask_out: wp.array2d(dtype=wp.int32),
 ):
+    # Restore observation buffer from parent state (critical for MCTS branching)
+    wp.copy(obs_buf, obs_in)
+
     # Copy state arrays from JAX into Warp struct
 {chr(10).join(copy_state_in)}
 
@@ -379,11 +384,12 @@ def step_func(
     output_dims["action_mask_out"] = (num_envs, num_actions)
 
     # Create pytree wrapper
-    def jax_step(state_pytree: dict, action: jnp.ndarray):
+    def jax_step(state_pytree: dict, obs: jnp.ndarray, action: jnp.ndarray):
         """Step MDP - compatible with jax.lax.scan.
 
         Args:
             state_pytree: State as nested dict of JAX arrays
+            obs: (num_envs, obs_dim) current observation (flows through for MCTS)
             action: (num_envs,) int32 actions
 
         Returns:
@@ -397,17 +403,17 @@ def step_func(
         # Flatten state pytree (sorted key order matches our leaves)
         state_leaves, treedef = jax.tree_util.tree_flatten(state_pytree)
 
-        # Call jax_callable: action, state_in..., state_out..., obs, reward, done, returns, action_mask
-        all_outputs = jax_step_raw(action, *state_leaves, output_dims=output_dims)
+        # Call jax_callable: action, obs_in, state_in..., state_out..., obs, reward, done, returns, action_mask
+        all_outputs = jax_step_raw(action, obs, *state_leaves, output_dims=output_dims)
 
         # Split outputs: first num_state_leaves are state, rest are obs/reward/done/returns/action_mask
         new_state_leaves = all_outputs[:num_state_leaves]
-        obs, reward, done, returned_returns, action_mask = all_outputs[num_state_leaves:]
+        new_obs, reward, done, returned_returns, action_mask = all_outputs[num_state_leaves:]
 
         # Unflatten state back to pytree
         new_state_pytree = jax.tree_util.tree_unflatten(treedef, new_state_leaves)
 
-        return new_state_pytree, obs, reward, done, returned_returns, action_mask
+        return new_state_pytree, new_obs, reward, done, returned_returns, action_mask
 
     return jax_step, output_dims, leaves
 
@@ -433,7 +439,9 @@ def create_jax_step(
 ) -> Tuple[dict, jnp.ndarray, jnp.ndarray, Callable]:
     """Create a stateless JAX step function from an MDPSpec.
 
-    State flows as a pytree (nested dict of arrays) - truly stateless.
+    State and observation flow as pytrees - truly stateless. Observation flows
+    through step_fn to enable correct MCTS branching (each branch gets its own
+    observation buffer via JAX's copy-on-write semantics).
 
     Args:
         mdp: MDPSpec from registry.make()
@@ -445,7 +453,7 @@ def create_jax_step(
             initial_state: State as pytree (nested dict of JAX arrays)
             initial_obs: JAX array (num_envs, obs_dim)
             initial_action_mask: JAX array (num_envs, num_actions) legal action mask
-            step_fn(state, action) -> (new_state, obs, reward, done, returned_returns, action_mask)
+            step_fn(state, obs, action) -> (new_state, obs, reward, done, returned_returns, action_mask)
 
     Example with jax.lax.scan:
         from registry import make
@@ -457,8 +465,8 @@ def create_jax_step(
         # With jax.lax.scan (fast, no Python overhead):
         def scan_step(carry, action):
             state, obs, action_mask = carry
-            new_state, obs, reward, done, returns, action_mask = step_fn(state, action)
-            return (new_state, obs, action_mask), (obs, reward, done)
+            new_state, new_obs, reward, done, returns, action_mask = step_fn(state, obs, action)
+            return (new_state, new_obs, action_mask), (new_obs, reward, done)
 
         actions = jnp.zeros((100, 64), dtype=jnp.int32)
         (final_state, final_obs, _), trajectory = jax.lax.scan(
@@ -506,12 +514,14 @@ def create_jax_step(
 
         def jax_step_func(
             action: wp.array(dtype=wp.int32),
+            obs_in: wp.array2d(dtype=wp.float32),
             obs_out: wp.array2d(dtype=wp.float32),
             reward_out: wp.array(dtype=wp.float32),
             done_out: wp.array(dtype=wp.float32),
             returned_returns_out: wp.array(dtype=wp.float32),
             action_mask_out: wp.array2d(dtype=wp.int32),
         ):
+            wp.copy(obs_buf, obs_in)
             warp_state_ref[0] = step_fn(
                 warp_state_ref[0], action, mdp_config,
                 obs_buf, action_mask_buf, reward_buf, done_buf, info_buf
@@ -531,11 +541,11 @@ def create_jax_step(
             "action_mask_out": (num_envs, num_actions),
         }
 
-        def env_step(state_pytree: dict, action: jnp.ndarray):
+        def env_step(state_pytree: dict, obs: jnp.ndarray, action: jnp.ndarray):
             pytree_to_warp_struct(state_pytree, warp_state_ref[0])
-            obs, reward, done, returned_returns, action_mask = jax_step(action, output_dims=output_dims)
+            new_obs, reward, done, returned_returns, action_mask = jax_step(action, obs, output_dims=output_dims)
             new_state_pytree = warp_struct_to_pytree(warp_state_ref[0])
-            return new_state_pytree, obs, reward, done, returned_returns, action_mask
+            return new_state_pytree, new_obs, reward, done, returned_returns, action_mask
 
     # Initial observation via DLPack (stays on GPU)
     initial_obs = jax.dlpack.from_dlpack(obs_buf)
