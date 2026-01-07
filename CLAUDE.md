@@ -26,7 +26,21 @@ Stateless MDP architecture for GPU-accelerated reinforcement learning.
 
 ## Key Patterns
 
-Basic episode loop:
+Native Warp (in-place mutation):
+```python
+from registry import make
+import warp as wp
+
+mdp = make("gridworld-tmaze-v0", num_envs=64)
+state, config, obs, action_mask, reward, done, info = mdp.init(mdp.config)
+actions = wp.zeros(64, dtype=wp.int32)
+
+for _ in range(100):
+    mdp.step(state, actions, config, obs, action_mask, reward, done, info)
+    wp.synchronize()
+```
+
+JAX wrapped (pure functional):
 ```python
 from registry import make
 from core.jax_wrapper import create_jax_step
@@ -34,13 +48,13 @@ import jax.numpy as jnp
 
 mdp = make("gridworld-tmaze-v0", num_envs=64)
 state, obs, action_mask, step_fn = create_jax_step(mdp)
+action = jnp.zeros(64, dtype=jnp.int32)
 
 for _ in range(100):
-    action = jnp.zeros(64, dtype=jnp.int32)  # All North
     state, obs, reward, done, returns, action_mask = step_fn(state, obs, action)
 ```
 
-With jax.lax.scan:
+JAX with jax.lax.scan:
 ```python
 import jax
 
