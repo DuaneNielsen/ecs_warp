@@ -1,25 +1,34 @@
 # Project Context
 
-Stateless MDP architecture. These files are the reference implementation:
+Stateless MDP architecture for GPU-accelerated reinforcement learning.
 
-## Core
-- `core/mdp_core.py` - MDP factory: create_mdp, create_mdp_from_module with obs/legal_actions overrides
-- `core/jax_wrapper.py` - JAX/Gymnax wrappers: WarpEnvWrapper, LogWrapper
-- `core/mdp_wrappers.py` - wrappers pattern and implementations of common use cases 
+## Core Framework
+- `core/mdp_core.py` - MDP factory: create_mdp_from_module, wrap_action_space, extend_struct
+- `core/jax_wrapper.py` - JAX integration: create_jax_step, WarpEnvWrapper
+- `core/mdp_wrappers.py` - Wrappers: time_limit
+- `core/spec.py` - Observation and action specs: ObsType, ActionSpec
 
 ## Registry & Algorithms
-- `registry.py` - MDP registry: make(), register(), list_mdps(), MDPSpec
-- `algos/ppo.py` - PPO implementation for Warp MDPs
+- `registry.py` - MDP registry: make(), register(), list_mdps()
+- `algos/ppo.py` - PPO training
+- `algos/mcts_train.py` - MCTS (AlphaZero-style) training
+- `algos/benchmarks.md` - Training benchmark results
 
 ## Gridworld Environment
-- `envs/gridworld.py` - Vectorized gridworld: Config, State, Obs, ImageObs, kernels, obs/image_obs functions
-- `envs/gridworld_levels.py` - Level registry: LEVELS dict, apply_level(), register_level()
-- `envs/gridworld_render.py` - ASCII rendering: render(), render_tiled(), print_grid()
-- `envs/GRIDWORLD.md` - Gridworld documentation
+- `envs/gridworld.py` - Vectorized gridworld: Config, State, Obs, kernels
+- `envs/gridworld_levels.py` - Level registry: LEVELS dict, apply_level()
+- `envs/gridworld_render.py` - ASCII rendering
+- `envs/gridworld_gpu_render.py` - GPU rendering
+- `envs/benchmark_gridworld.py` - Raw Warp performance benchmark
+- `envs/benchmark_gridworld_jax.py` - JAX wrapper performance benchmark
+- `envs/gridworld_demo.py` - Interactive demo
+- `envs/benchmarks.md` - Environment benchmark results
 
-## Third Party
-- `third_party/purejaxrl/` - Reference JAX PPO implementation
+## Key Patterns
 
-## Docs
+Step function signature (JAX wrapper):
+```python
+new_state, new_obs, reward, done, returns, action_mask = step_fn(state, obs, action)
+```
 
-- `README.md` - Documentation for the project
+Observations flow through step_fn to support MCTS tree search with JAX copy-on-write.

@@ -49,23 +49,6 @@ uv run python algos/mcts_train.py --env gridworld-tmaze-lava-v0 --num-envs 64
 
 See `algos/benchmarks.md` for training results.
 
-## Project Structure
-
-```
-algos/              # Training algorithms (PPO, MCTS)
-core/               # MDP framework
-  mdp_core.py       # MDP factory: create_mdp_from_module, wrap_action_space
-  jax_wrapper.py    # JAX integration: create_jax_step, WarpEnvWrapper
-  mdp_wrappers.py   # Wrappers: time_limit
-  spec.py           # Observation and action specs
-envs/               # Environments
-  gridworld.py      # Vectorized gridworld implementation
-  gridworld_levels.py  # Level registry
-  gridworld_render.py  # ASCII rendering
-  gridworld_gpu_render.py  # GPU rendering
-registry.py         # MDP registry: make(), register(), list_mdps()
-```
-
 ## Design Principles
 
 ### 1. Stateless, Clean Separation Between Data and Functions
