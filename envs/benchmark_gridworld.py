@@ -1,5 +1,9 @@
 """Benchmark gridworld environment at different scales."""
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
 import argparse
 import warp as wp
 import time

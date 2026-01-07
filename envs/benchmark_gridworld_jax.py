@@ -1,5 +1,9 @@
 """Benchmark gridworld environment with JAX wrapper using jax.lax.scan."""
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
 import argparse
 import os
 import time
@@ -84,38 +88,38 @@ def benchmark_config(name, grid_width, grid_height, max_goals, env_name, num_wor
 
         # Define scan step function
         def scan_step(carry, _):
-            state = carry
-            new_state, obs, reward, done, returned_returns, action_mask = env_step(state, actions)
-            return new_state, None
+            state, obs = carry
+            new_state, new_obs, reward, done, returned_returns, action_mask = env_step(state, obs, actions)
+            return (new_state, new_obs), None
 
         # Create JIT-compiled step functions with fixed lengths
         @jax.jit
-        def run_warmup(state):
-            final_state, _ = jax.lax.scan(scan_step, state, None, length=warmup_steps)
-            return final_state
+        def run_warmup(carry):
+            final_carry, _ = jax.lax.scan(scan_step, carry, None, length=warmup_steps)
+            return final_carry
 
         @jax.jit
-        def run_benchmark(state):
-            final_state, _ = jax.lax.scan(scan_step, state, None, length=num_steps)
-            return final_state
+        def run_benchmark(carry):
+            final_carry, _ = jax.lax.scan(scan_step, carry, None, length=num_steps)
+            return final_carry
 
         # Warmup (compile + warm caches)
-        state = initial_state
-        state = run_warmup(state)
-        jax.block_until_ready(state)
+        carry = (initial_state, initial_obs)
+        carry = run_warmup(carry)
+        jax.block_until_ready(carry)
 
         # Benchmark with optional profiling
-        state = initial_state
+        carry = (initial_state, initial_obs)
         if profile:
             with wp.ScopedTimer(name, cuda_filter=wp.TIMING_KERNEL, synchronize=True, print=False) as timer:
-                state = run_benchmark(state)
-                jax.block_until_ready(state)
+                carry = run_benchmark(carry)
+                jax.block_until_ready(carry)
             elapsed = timer.elapsed
             timing_results = timer.timing_results
         else:
             start = time.perf_counter()
-            state = run_benchmark(state)
-            jax.block_until_ready(state)
+            carry = run_benchmark(carry)
+            jax.block_until_ready(carry)
             elapsed = time.perf_counter() - start
             timing_results = None
 
