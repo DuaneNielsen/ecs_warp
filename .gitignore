@@ -29,3 +29,6 @@ imgui.ini
 
 # Scratch/experimental code
 scratch/
+
+# Plans directory (local planning docs)
+plans/

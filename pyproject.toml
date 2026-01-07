@@ -9,6 +9,7 @@ dependencies = [
     "gymnax>=0.0.9",
     "imgui[pyglet]>=2.0.0",
     "jax[cuda12]>=0.8.1",
+    "mctx>=0.0.6",
     "newton-physics>=0.1.1a2",
     "optax>=0.2.6",
     "pyglet>=2.0",
