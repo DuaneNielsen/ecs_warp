@@ -40,4 +40,17 @@ for _ in range(100):
     state, obs, reward, done, returns, action_mask = step_fn(state, obs, action)
 ```
 
+With jax.lax.scan:
+```python
+import jax
+
+def scan_step(carry, _):
+    state, obs = carry
+    action = jnp.zeros(64, dtype=jnp.int32)
+    state, obs, reward, done, returns, mask = step_fn(state, obs, action)
+    return (state, obs), reward
+
+(final_state, final_obs), rewards = jax.lax.scan(scan_step, (state, obs), None, length=100)
+```
+
 Observations flow through step_fn to support MCTS tree search with JAX copy-on-write.
