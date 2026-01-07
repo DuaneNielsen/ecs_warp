@@ -26,9 +26,18 @@ Stateless MDP architecture for GPU-accelerated reinforcement learning.
 
 ## Key Patterns
 
-Step function signature (JAX wrapper):
+Basic episode loop:
 ```python
-new_state, new_obs, reward, done, returns, action_mask = step_fn(state, obs, action)
+from registry import make
+from core.jax_wrapper import create_jax_step
+import jax.numpy as jnp
+
+mdp = make("gridworld-tmaze-v0", num_envs=64)
+state, obs, action_mask, step_fn = create_jax_step(mdp)
+
+for _ in range(100):
+    action = jnp.zeros(64, dtype=jnp.int32)  # All North
+    state, obs, reward, done, returns, action_mask = step_fn(state, obs, action)
 ```
 
 Observations flow through step_fn to support MCTS tree search with JAX copy-on-write.
