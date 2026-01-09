@@ -1,4 +1,4 @@
-# ECS Warp
+# Lightspeed
 
 GPU-accelerated environments for reinforcement learning using NVIDIA Warp.
 
